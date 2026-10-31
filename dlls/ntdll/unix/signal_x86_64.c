@@ -507,6 +507,7 @@ struct amd64_thread_data
     void                **instrumentation_callback; /* 0330 */
     DWORD                 fs;            /* 0338 WOW TEB selector */
     DWORD                 mxcsr;         /* 033c Unix-side mxcsr register */
+    void                 *wow_fsbase;    /* 0340 PS4: the 32-bit TEB, FS's base outside the Unix side */
 };
 
 C_ASSERT( sizeof(struct amd64_thread_data) <= sizeof(((struct ntdll_thread_data *)0)->cpu_data) );
@@ -515,6 +516,17 @@ C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, fra
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, instrumentation_callback ) == 0x330 );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, fs ) == 0x338 );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, mxcsr ) == 0x33c );
+C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, wow_fsbase ) == 0x340 );
+
+#ifdef __PS4_WINE__
+/* FS's base, with no C library in between (its errno is thread data FS may not reach yet) */
+static inline void ps4_set_fsbase( void *const *base )
+{
+    long ret;
+    __asm__ volatile( "syscall" : "=a" (ret) : "a" (165 /* SYS_sysarch */), "D" (129 /* AMD64_SET_FSBASE */),
+                      "S" (base) : "rcx", "rdx", "r8", "r9", "r10", "r11", "memory", "cc" );
+}
+#endif
 
 static inline struct amd64_thread_data *amd64_thread_data(void)
 {
@@ -909,6 +921,11 @@ static inline ucontext_t *init_handler( void *sigcontext )
 {
 #ifdef __PS4_WINE__
     amd64_set_gsbase( get_current_teb() );
+    if (fs32_sel)
+    {
+        struct amd64_thread_data *thread_data = (struct amd64_thread_data *)&get_current_teb()->GdiTebBatch;
+        if (thread_data->pthread_teb) ps4_set_fsbase( &thread_data->pthread_teb );
+    }
 #endif
     clear_alignment_flag();
 #ifdef __linux__
@@ -950,6 +967,14 @@ static inline void leave_handler( ucontext_t *sigcontext )
     if (!is_inside_signal_stack( (void *)RSP_sig(sigcontext )) &&
         !is_inside_syscall( RSP_sig(sigcontext )))
         _thread_set_tsd_base( (uint64_t)NtCurrentTeb() );
+#elif defined __PS4_WINE__
+    if (fs32_sel &&
+        !is_inside_signal_stack( (void *)RSP_sig(sigcontext )) &&
+        !is_inside_syscall( RSP_sig(sigcontext )))
+    {
+        struct amd64_thread_data *thread_data = (struct amd64_thread_data *)&get_current_teb()->GdiTebBatch;
+        if (thread_data->wow_fsbase) ps4_set_fsbase( &thread_data->wow_fsbase );
+    }
 #endif
     if (is_16bit( sigcontext )) return;
 #ifdef DS_sig
@@ -1817,6 +1842,16 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
                    "movl $0x3000003,%eax\n\t"  /* _thread_set_tsd_base */
                    "syscall\n\t"
                    "movq %r10,%rcx\n\t"
+#elif defined __PS4_WINE__
+                   "cmpq $0,0x340(%r13)\n\t"   /* amd64_thread_data()->wow_fsbase: 32-bit programs */
+                   "jz 1f\n\t"
+                   "movq %rcx,%r15\n\t"
+                   "movl $129,%edi\n\t"        /* AMD64_SET_FSBASE */
+                   "leaq 0x340(%r13),%rsi\n\t"
+                   "movl $165,%eax\n\t"        /* SYS_sysarch */
+                   "syscall\n\t"
+                   "movq %r15,%rcx\n"
+                   "1:\n\t"
 #endif
                    "movq 0x330(%r13),%r10\n\t" /* amd64_thread_data()->instrumentation_callback */
                    "movq (%r10),%r10\n\t"
@@ -2861,6 +2896,9 @@ void signal_init_process(void)
 #ifdef __linux__
         cs32_sel = 0x23;
         fs32_sel = alloc_fs_sel( -1, wow_teb );
+#elif defined(__PS4_WINE__)
+        cs32_sel = 0x33;  /* the GDT's 32-bit user code */
+        fs32_sel = 0x13;  /* its 32-bit fs entry: what %fs always holds; the base is set (sysarch) */
 #elif defined(__APPLE__)
         cs32_sel = ldt_alloc_entry( ldt_make_cs32_entry() );
 #endif
@@ -2926,6 +2964,11 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, BOOL suspend, 
     amd64_set_gsbase( teb );
     ps4_thread_teb = teb;
     ps4_thread_register();
+    if (fs32_sel && get_wow_teb( teb ))
+    {
+        amd64_get_fsbase( &thread_data->pthread_teb );
+        thread_data->wow_fsbase = get_wow_teb( teb );
+    }
 #elif defined(__NetBSD__)
     sysarch( X86_64_SET_GSBASE, &teb );
 #elif defined (__APPLE__)
@@ -3139,6 +3182,21 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "syscall\n\t"
                    "leaq -0x98(%rbp),%rcx\n"
                    "2:\n\t"
+#elif defined __PS4_WINE__
+                   "cmpq $0,0x320(%r13)\n\t"       /* amd64_thread_data()->pthread_teb: 32-bit programs */
+                   "jz 2f\n\t"
+                   "pushq %r8\n\t"
+                   "pushq %r9\n\t"
+                   "pushq %r10\n\t"
+                   "movl $129,%edi\n\t"            /* AMD64_SET_FSBASE */
+                   "leaq 0x320(%r13),%rsi\n\t"
+                   "movl $165,%eax\n\t"            /* SYS_sysarch */
+                   "syscall\n\t"
+                   "popq %r10\n\t"
+                   "popq %r9\n\t"
+                   "popq %r8\n\t"
+                   "leaq -0x98(%rbp),%rcx\n"
+                   "2:\n\t"
 #elif defined __APPLE__
                    "movq 0x320(%r13),%rdi\n\t"     /* amd64_thread_data()->pthread_teb */
                    "xorl %esi,%esi\n\t"
@@ -3200,6 +3258,18 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "syscall\n\t"
                    "movq %rdx,%rcx\n\t"
                    "movq %r8,%rax\n\t"
+#elif defined __PS4_WINE__
+                   "cmpq $0,0x340(%r13)\n\t"       /* amd64_thread_data()->wow_fsbase: 32-bit programs */
+                   "jz 1f\n\t"
+                   "movq %rax,%r14\n\t"
+                   "movq %rcx,%r15\n\t"
+                   "movl $129,%edi\n\t"            /* AMD64_SET_FSBASE */
+                   "leaq 0x340(%r13),%rsi\n\t"
+                   "movl $165,%eax\n\t"            /* SYS_sysarch */
+                   "syscall\n\t"
+                   "movq %r15,%rcx\n\t"
+                   "movq %r14,%rax\n"
+                   "1:\n\t"
 #endif
                    "movl 0xb4(%rcx),%edx\n\t"      /* frame->restore_flags */
                    "testl $0x48,%edx\n\t"          /* CONTEXT_FLOATING_POINT | CONTEXT_XSTATE */
@@ -3427,6 +3497,20 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "mov $158,%eax\n\t"             /* SYS_arch_prctl */
                    "syscall\n\t"
                    "2:\n\t"
+#elif defined __PS4_WINE__
+                   "cmpq $0,0x320(%r13)\n\t"       /* amd64_thread_data()->pthread_teb: 32-bit programs */
+                   "jz 2f\n\t"
+                   "pushq %r8\n\t"
+                   "pushq %r10\n\t"
+                   "pushq %rdx\n\t"
+                   "movl $129,%edi\n\t"            /* AMD64_SET_FSBASE */
+                   "leaq 0x320(%r13),%rsi\n\t"
+                   "movl $165,%eax\n\t"            /* SYS_sysarch */
+                   "syscall\n\t"
+                   "popq %rdx\n\t"
+                   "popq %r10\n\t"
+                   "popq %r8\n"
+                   "2:\n\t"
 #elif defined __APPLE__
                    "movq 0x320(%r13),%rdi\n\t"     /* amd64_thread_data()->pthread_teb */
                    "xorl %esi,%esi\n\t"
@@ -3469,6 +3553,19 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "movq %r14,%rcx\n\t"
                    "movq %rdx,%rax\n\t"
                    "movq 0x60(%rcx),%r14\n\t"
+#elif defined __PS4_WINE__
+                   "cmpq $0,0x340(%r13)\n\t"       /* amd64_thread_data()->wow_fsbase: 32-bit programs */
+                   "jz 1f\n\t"
+                   "leaq 0x340(%r13),%rsi\n\t"
+                   "movq %rax,%r13\n\t"
+                   "movq %rcx,%r14\n\t"
+                   "movl $129,%edi\n\t"            /* AMD64_SET_FSBASE */
+                   "movl $165,%eax\n\t"            /* SYS_sysarch */
+                   "syscall\n\t"
+                   "movq %r14,%rcx\n\t"
+                   "movq %r13,%rax\n\t"
+                   "movq 0x60(%rcx),%r14\n"
+                   "1:\n\t"
 #endif
                    "movq 0x58(%rcx),%r13\n\t"
                    "movq 0x28(%rcx),%rdi\n\t"

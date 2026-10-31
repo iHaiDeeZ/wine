@@ -220,7 +220,11 @@ __ASM_GLOBAL_FUNC( syscall_32to64,
                    "movq %rax,0x20(%rsp)\n\t"
                    "mov %ax,%ds\n\t"
                    "mov %ax,%es\n\t"
-                   "mov 0x90(%r13),%fs\n\t"     /* context->SegFs */
+                   "movw %fs,%ax\n\t"
+                   "cmpw 0x90(%r13),%ax\n\t"    /* context->SegFs */
+                   "je 1f\n\t"                  /* (the PS4: a load would take the GDT entry's base) */
+                   "mov 0x90(%r13),%fs\n"
+                   "1:\n\t"
                    "movl 0xc4(%r13),%eax\n\t"   /* context->Esp */
                    "movq %rax,0x18(%rsp)\n\t"
                    "movl 0xc0(%r13),%eax\n\t"   /* context->EFlags */
