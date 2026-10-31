@@ -625,6 +625,15 @@ static void process_sigkill( void *private )
     struct process *process = private;
     int signal = 0;
 
+#ifdef __PS4_WINE__
+    /* the program ran in this process (a thread of it): nothing to wait for, nothing to kill */
+    if (process->unix_pid == getpid())
+    {
+        process->sigkill_timeout = NULL;
+        process_died( process );
+        return;
+    }
+#endif
     process->sigkill_delay *= 2;
     if (process->sigkill_delay >= TICKS_PER_SEC / 2)
         signal = SIGKILL;
