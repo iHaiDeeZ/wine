@@ -2757,6 +2757,9 @@ static NTSTATUS map_pe_header( void *ptr, size_t size, size_t map_size, int fd, 
  */
 static void *get_host_addr_space_limit(void)
 {
+#ifdef __PS4_WINE__
+    return (char *)ps4_vm_address_limit() - (granularity_mask + 1);
+#endif
     unsigned int flags = MAP_PRIVATE | MAP_ANON;
     UINT_PTR addr = (UINT_PTR)1 << 63;
 
