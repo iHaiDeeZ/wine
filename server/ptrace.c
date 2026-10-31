@@ -227,6 +227,8 @@ static inline int tkill( int tgid, int pid, int sig )
     return ret;
 #elif (defined(__FreeBSD__) || defined (__FreeBSD_kernel__)) && defined(HAVE_THR_KILL2)
     return thr_kill2( tgid, pid, sig );
+#elif defined(__PS4_WINE__)
+    return ps4_thread_kill( pid, sig );
 #else
     errno = ENOSYS;
     return -1;

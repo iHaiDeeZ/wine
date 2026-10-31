@@ -194,7 +194,7 @@ __ASM_GLOBAL_FUNC( modify_ldt,
 #define FPU_sig(context)     ((void *)((context)->uc_mcontext.fpregs))
 #define XState_sig(fpu)      (((unsigned int *)((XMM_SAVE_AREA32 *)fpu)->Reserved4)[12] == FP_XSTATE_MAGIC1 ? (XSAVE_AREA_HEADER *)(((XMM_SAVE_AREA32 *)fpu) + 1) : NULL)
 
-#elif defined(__FreeBSD__) || defined (__FreeBSD_kernel__)
+#elif defined(__FreeBSD__) || defined (__FreeBSD_kernel__) || defined(__PS4_WINE__)
 
 #include <machine/trap.h>
 
@@ -362,7 +362,7 @@ static inline const WORD *SS_sig_ptr( const ucontext_t *context )
 
 enum i386_trap_code
 {
-#if defined(__FreeBSD__) || defined (__FreeBSD_kernel__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
+#if defined(__FreeBSD__) || defined (__FreeBSD_kernel__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__) || defined(__PS4_WINE__)
     TRAP_x86_DIVIDE     = T_DIVIDE,     /* Division by zero exception */
     TRAP_x86_TRCTRAP    = T_TRCTRAP,    /* Single-step exception */
     TRAP_x86_NMI        = T_NMI,        /* NMI interrupt */
@@ -525,7 +525,7 @@ static unsigned int frame_size;
 static unsigned int xstate_size = sizeof(XSAVE_AREA_HEADER);
 static UINT64 xstate_extended_features;
 
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__PS4_WINE__)
 static inline TEB *get_current_teb(void)
 {
     unsigned long rsp;
@@ -907,6 +907,9 @@ __ASM_GLOBAL_FUNC( clear_alignment_flag,
  */
 static inline ucontext_t *init_handler( void *sigcontext )
 {
+#ifdef __PS4_WINE__
+    amd64_set_gsbase( get_current_teb() );
+#endif
     clear_alignment_flag();
 #ifdef __linux__
     if (fs32_sel)
@@ -2314,7 +2317,7 @@ static inline BOOL check_invalid_gsbase( ucontext_t *ucontext )
         __asm__("rdgsbase %0" : "=r" (cur_gsbase));
     else
         arch_prctl( ARCH_GET_GS, &cur_gsbase );
-#elif defined(__FreeBSD__) || defined(__FreeBSD_kernel__)
+#elif defined(__FreeBSD__) || defined(__FreeBSD_kernel__) || defined(__PS4_WINE__)
     amd64_get_gsbase( (void**)&cur_gsbase );
 #elif defined(__NetBSD__)
     sysarch( X86_64_GET_GSBASE, &cur_gsbase );
@@ -2375,7 +2378,7 @@ static inline BOOL check_invalid_gsbase( ucontext_t *ucontext )
 
 #ifdef __linux__
     arch_prctl( ARCH_SET_GS, teb );
-#elif defined(__FreeBSD__) || defined(__FreeBSD_kernel__)
+#elif defined(__FreeBSD__) || defined(__FreeBSD_kernel__) || defined(__PS4_WINE__)
     amd64_set_gsbase( teb );
 #elif defined(__NetBSD__)
     sysarch( X86_64_SET_GSBASE, &teb );
@@ -2913,6 +2916,10 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, BOOL suspend, 
     }
 #elif defined (__FreeBSD__) || defined (__FreeBSD_kernel__)
     amd64_set_gsbase( teb );
+#elif defined(__PS4_WINE__)
+    amd64_set_gsbase( teb );
+    ps4_thread_teb = teb;
+    ps4_thread_register();
 #elif defined(__NetBSD__)
     sysarch( X86_64_SET_GSBASE, &teb );
 #elif defined (__APPLE__)

@@ -640,7 +640,7 @@ static char *create_server_dir( int force )
 
     /* create the base directory if needed */
 
-#ifdef __ANDROID__  /* there's no /tmp dir on Android */
+#if defined(__ANDROID__) || defined(__PS4_WINE__)  /* there's no /tmp dir on Android */
     if (asprintf( &base_dir, "%s/.wineserver", config_dir ) == -1)
         fatal_error( "out of memory\n" );
 #else
@@ -901,6 +901,15 @@ void open_master_socket(void)
     init_tracing_mechanism();
     close( fd );
 }
+
+#ifdef __PS4_WINE__
+/* WinePS4: the server directory without the master socket or the lock (one client, this process). */
+void ps4_server_dir_init(void)
+{
+    server_dir = create_server_dir( 1 );
+    init_tracing_mechanism();
+}
+#endif
 
 /* master socket timer expiration handler */
 static void close_socket_timeout( void *arg )

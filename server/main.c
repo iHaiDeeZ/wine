@@ -241,6 +241,35 @@ static void init_limits(void)
 #endif
 }
 
+#ifdef __PS4_WINE__
+extern void ps4_server_dir_init(void);
+
+/* WinePS4: wineserver as a thread of the app's process. Its signals belong to ntdll in this process,
+ * so init_signals() is left out (it only handles SIGCHLD/SIGHUP/SIGINT/SIGTERM/SIGIO for a server
+ * of its own). */
+int ps4_wineserver_main( int client_fd )
+{
+    server_argv0 = "wineserver";
+    foreground = 1;
+    if (getenv( "WINEPS4_SERVER_DEBUG" )) debug_level = atoi( getenv( "WINEPS4_SERVER_DEBUG" ));
+    init_limits();
+    sock_init();
+    ps4_server_dir_init();
+    if (debug_level) fprintf( stderr, "wineserver: starting in-process
+" );
+    set_current_time();
+    init_memory();
+    init_directories( load_intl_file() );
+    init_threading();
+    init_registry();
+    if (!create_process( client_fd, NULL, 0, NULL, NULL, NULL, 0, NULL ))
+        fatal_error( "wineserver: could not create the first process
+" );
+    main_loop();
+    return 0;
+}
+#endif
+
 int main( int argc, char *argv[] )
 {
     setvbuf( stderr, NULL, _IOLBF, 0 );

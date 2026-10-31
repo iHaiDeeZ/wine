@@ -448,10 +448,14 @@ static void set_config_dir(void)
 
 static void init_paths(void)
 {
+#ifdef __PS4_WINE__
+    ntdll_dir = strdup( LIBDIR "/wine/x86_64-unix" );
+#else
     Dl_info info;
 
     if (!dladdr( init_paths, &info ) || !(ntdll_dir = realpath_dirname( info.dli_fname )))
         fatal_error( "cannot get path to ntdll.so\n" );
+#endif
 
     if ((build_dir = remove_tail( ntdll_dir, "/dlls/ntdll" )))
     {
