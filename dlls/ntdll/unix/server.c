@@ -1399,17 +1399,8 @@ static void server_connect_error( const char *serverdir )
  *
  * Attempt to connect to an existing server socket.
  */
-#ifdef __PS4_WINE__
-extern int ps4_start_wineserver( void );
-#endif
 static int server_connect(void)
 {
-#ifdef __PS4_WINE__
-    /* the prefix with its dosdevices links, then the server as a thread of this process */
-    initial_cwd = setup_config_dir();
-    fchdir( initial_cwd );
-    return ps4_start_wineserver();
-#endif
     struct sockaddr_un addr;
     struct stat st;
     int s, slen, retry;
@@ -1453,7 +1444,12 @@ static int server_connect(void)
 
         /* try to connect to it */
         addr.sun_family = AF_UNIX;
+#ifdef __PS4_WINE__
+        /* absolute: the PS4 kernel takes no relative names */
+        snprintf( addr.sun_path, sizeof(addr.sun_path), "%s/%s", server_dir, SOCKETNAME );
+#else
         strcpy( addr.sun_path, SOCKETNAME );
+#endif
         slen = sizeof(addr) - sizeof(addr.sun_path) + strlen(addr.sun_path) + 1;
 #ifdef HAVE_STRUCT_SOCKADDR_UN_SUN_LEN
         addr.sun_len = slen;

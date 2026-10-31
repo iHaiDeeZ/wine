@@ -531,6 +531,12 @@ static NTSTATUS loader_exec( char **argv, WORD machine )
     static char noexec[] = "WINELOADERNOEXEC=1";
 
     putenv( noexec );
+#ifdef __PS4_WINE__
+    /* the app is the loader: a program process of it (port/ps4_main.c, WINESERVERSOCKET) */
+    argv[1] = (char *)"/app0/wineps4.bin";
+    execv( argv[1], argv + 1 );
+    return STATUS_INVALID_IMAGE_FORMAT;
+#endif
 
     if (((argv[1] = get_alternate_wineloader( machine )))) preloader_exec( argv );
 
@@ -602,6 +608,13 @@ static int exec_wineserver( pid_t *pid, char **argv )
  */
 void start_server( BOOL debug )
 {
+#ifdef __PS4_WINE__
+    /* the desktop process runs the server: a program can't start one */
+    static BOOL said;
+    if (!said) MESSAGE( "wine: wineserver is not running (WinePS4's desktop starts it)\n" );
+    said = TRUE;
+    return;
+#endif
     static BOOL started;  /* we only try once */
     char *argv[3];
     static char debug_flag[] = "-d";

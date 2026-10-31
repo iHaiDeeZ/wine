@@ -812,7 +812,12 @@ static void acquire_lock(void)
 
     if ((fd = socket( AF_UNIX, SOCK_STREAM, 0 )) == -1) fatal_error( "socket: %s\n", strerror( errno ));
     addr.sun_family = AF_UNIX;
+#ifdef __PS4_WINE__
+    /* absolute: the PS4 kernel takes no relative names */
+    snprintf( addr.sun_path, sizeof(addr.sun_path), "%s/%s", server_dir, server_socket_name );
+#else
     strcpy( addr.sun_path, server_socket_name );
+#endif
     slen = sizeof(addr) - sizeof(addr.sun_path) + strlen(addr.sun_path) + 1;
 #ifdef HAVE_STRUCT_SOCKADDR_UN_SUN_LEN
     addr.sun_len = slen;

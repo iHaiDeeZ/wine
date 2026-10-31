@@ -257,19 +257,28 @@ int ps4_wineserver_main( int client_fd )
     if (getenv( "WINEPS4_SERVER_DEBUG" )) debug_level = atoi( getenv( "WINEPS4_SERVER_DEBUG" ));
     init_limits();
     sock_init();
-    ps4_server_dir_init();
+    if (client_fd < 0)
+    {
+        /* the app's server: every program connects to its socket; it stays when none runs */
+        master_socket_timeout = TIMEOUT_INFINITE;
+        open_master_socket();
+    }
+    else ps4_server_dir_init();
     if (debug_level) fprintf( stderr, "wineserver: starting in-process\n" );
     set_current_time();
     init_memory();
     init_directories( load_intl_file() );
     init_threading();
     init_registry();
-    /* what master_socket_poll_event does for a client that connects */
-    fcntl( client_fd, F_SETFL, O_NONBLOCK );
-    if (!(process = create_process( client_fd, NULL, 0, NULL, NULL, NULL, 0, NULL )))
-        fatal_error( "wineserver: could not create the first process\n" );
-    create_thread( -1, process, NULL );  /* sends ntdll its request pipe and the protocol version */
-    release_object( process );
+    if (client_fd >= 0)
+    {
+        /* what master_socket_poll_event does for a client that connects */
+        fcntl( client_fd, F_SETFL, O_NONBLOCK );
+        if (!(process = create_process( client_fd, NULL, 0, NULL, NULL, NULL, 0, NULL )))
+            fatal_error( "wineserver: could not create the first process\n" );
+        create_thread( -1, process, NULL );  /* sends ntdll its request pipe and the protocol version */
+        release_object( process );
+    }
     main_loop();
     return 0;
 }
