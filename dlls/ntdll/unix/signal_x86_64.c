@@ -519,6 +519,10 @@ C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, mxc
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, wow_fsbase ) == 0x340 );
 
 #ifdef __PS4_WINE__
+/* the handlers, without the C library's wrapper (it needs FS: ps4_wine_port.c) */
+extern int ps4_raw_sigaction( int sig, const struct sigaction *act, struct sigaction *old );
+#define sigaction( sig, act, old ) ps4_raw_sigaction( sig, act, old )
+
 /* FS's base, with no C library in between (its errno is thread data FS may not reach yet) */
 static inline void ps4_set_fsbase( void *const *base )
 {
@@ -920,12 +924,12 @@ __ASM_GLOBAL_FUNC( clear_alignment_flag,
 static inline ucontext_t *init_handler( void *sigcontext )
 {
 #ifdef __PS4_WINE__
-    amd64_set_gsbase( get_current_teb() );
     if (fs32_sel)
     {
         struct amd64_thread_data *thread_data = (struct amd64_thread_data *)&get_current_teb()->GdiTebBatch;
         if (thread_data->pthread_teb) ps4_set_fsbase( &thread_data->pthread_teb );
     }
+    amd64_set_gsbase( get_current_teb() );
 #endif
     clear_alignment_flag();
 #ifdef __linux__
