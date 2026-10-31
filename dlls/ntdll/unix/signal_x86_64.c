@@ -2845,7 +2845,13 @@ void signal_init_process(void)
 
     /* sneak in a syscall dispatcher pointer at a fixed address (7ffe1000) */
     ptr = (char *)user_shared_data + page_size;
+#ifdef __PS4_WINE__
+    /* 16 KiB host pages: this page is part of the USD's, already mapped; a mapping of its own would
+     * replace the USD too. virtual_map_user_shared_data() puts the pointer back after its remap. */
+    mprotect( user_shared_data, PS4_HOST_PAGE_SIZE, PROT_READ | PROT_WRITE );
+#else
     anon_mmap_fixed( ptr, page_size, PROT_READ | PROT_WRITE, 0 );
+#endif
     *(void **)ptr = __wine_syscall_dispatcher;
 
     xstate_extended_features = user_shared_data->XState.EnabledFeatures & ~(UINT64)3;

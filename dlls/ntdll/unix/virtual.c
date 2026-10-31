@@ -4406,12 +4406,27 @@ void virtual_map_user_shared_data(void)
         ERR( "failed to open the USD section: %08x\n", status );
         exit(1);
     }
+#ifdef __PS4_WINE__
+    /* 16 KiB host pages: the server's file is one host page (create_user_data_mapping), mapped whole,
+     * so it covers the syscall dispatcher pointer at 7ffe1000 too (signal_init_process): put it back */
+    void *dispatcher = *(void **)((char *)user_shared_data + page_size);
+
+    if ((res = server_get_unix_fd( section, 0, &fd, &needs_close, NULL, NULL )) ||
+        (user_shared_data != mmap( user_shared_data, PS4_HOST_PAGE_SIZE, PROT_READ | PROT_WRITE,
+                                   MAP_SHARED|MAP_FIXED, fd, 0 )))
+    {
+        ERR( "failed to remap the process USD: %d\n", res );
+        exit(1);
+    }
+    *(void **)((char *)user_shared_data + page_size) = dispatcher;
+#else
     if ((res = server_get_unix_fd( section, 0, &fd, &needs_close, NULL, NULL )) ||
         (user_shared_data != mmap( user_shared_data, page_size, PROT_READ, MAP_SHARED|MAP_FIXED, fd, 0 )))
     {
         ERR( "failed to remap the process USD: %d\n", res );
         exit(1);
     }
+#endif
     if (needs_close) close( fd );
     NtClose( section );
 }

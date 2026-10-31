@@ -1497,7 +1497,12 @@ struct object *create_user_data_mapping( struct object *root, const struct unico
     void *ptr;
     struct mapping *mapping;
 
+#ifdef __PS4_WINE__
+    /* one 16 KiB host page: ntdll maps it whole at 7ffe0000 (virtual_map_user_shared_data) */
+    if (!(mapping = create_mapping( root, name, attr, PS4_HOST_PAGE_SIZE,
+#else
     if (!(mapping = create_mapping( root, name, attr, sizeof(KUSER_SHARED_DATA),
+#endif
                                     SEC_COMMIT, 0, FILE_READ_DATA | FILE_WRITE_DATA, sd ))) return NULL;
     ptr = mmap( NULL, mapping->size, PROT_WRITE, MAP_SHARED, get_unix_fd( mapping->fd ), 0 );
     if (ptr != MAP_FAILED) user_shared_data = ptr;
