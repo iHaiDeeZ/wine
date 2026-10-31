@@ -522,6 +522,7 @@ C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct amd64_thread_data, wow
 /* the handlers, without the C library's wrapper (it needs FS: ps4_wine_port.c) */
 extern int ps4_raw_sigaction( int sig, const struct sigaction *act, struct sigaction *old );
 #define sigaction( sig, act, old ) ps4_raw_sigaction( sig, act, old )
+extern int ps4_foreign_signal( void *teb, int sig, siginfo_t *info, void *context );
 
 /* FS's base, with no C library in between (its errno is thread data FS may not reach yet) */
 static inline void ps4_set_fsbase( void *const *base )
@@ -2435,7 +2436,12 @@ static inline BOOL check_invalid_gsbase( ucontext_t *ucontext )
  */
 static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 {
-    ucontext_t *ucontext = init_handler( sigcontext );
+    ucontext_t *ucontext;
+
+#ifdef __PS4_WINE__
+    if (ps4_foreign_signal( get_current_teb(), signal, siginfo, sigcontext )) return;
+#endif
+    ucontext = init_handler( sigcontext );
     EXCEPTION_RECORD rec = { 0 };
     struct xcontext context;
 
@@ -2525,7 +2531,12 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
  */
 static void trap_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 {
-    ucontext_t *ucontext = init_handler( sigcontext );
+    ucontext_t *ucontext;
+
+#ifdef __PS4_WINE__
+    if (ps4_foreign_signal( get_current_teb(), signal, siginfo, sigcontext )) return;
+#endif
+    ucontext = init_handler( sigcontext );
     EXCEPTION_RECORD rec = { 0 };
     struct xcontext context;
 
@@ -2559,7 +2570,12 @@ static void trap_handler( int signal, siginfo_t *siginfo, void *sigcontext )
  */
 static void fpe_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 {
-    ucontext_t *ucontext = init_handler( sigcontext );
+    ucontext_t *ucontext;
+
+#ifdef __PS4_WINE__
+    if (ps4_foreign_signal( get_current_teb(), signal, siginfo, sigcontext )) return;
+#endif
+    ucontext = init_handler( sigcontext );
     EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)RIP_sig(ucontext) };
     struct xcontext context;
 
@@ -2615,7 +2631,12 @@ static void fpe_handler( int signal, siginfo_t *siginfo, void *sigcontext )
  */
 static void int_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 {
-    ucontext_t *ucontext = init_handler( sigcontext );
+    ucontext_t *ucontext;
+
+#ifdef __PS4_WINE__
+    if (ps4_foreign_signal( get_current_teb(), signal, siginfo, sigcontext )) return;
+#endif
+    ucontext = init_handler( sigcontext );
     HANDLE handle;
 
     if (p__wine_ctrl_routine)
@@ -2635,7 +2656,12 @@ static void int_handler( int signal, siginfo_t *siginfo, void *sigcontext )
  */
 static void abrt_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 {
-    ucontext_t *ucontext = init_handler( sigcontext );
+    ucontext_t *ucontext;
+
+#ifdef __PS4_WINE__
+    if (ps4_foreign_signal( get_current_teb(), signal, siginfo, sigcontext )) return;
+#endif
+    ucontext = init_handler( sigcontext );
     EXCEPTION_RECORD rec = { EXCEPTION_WINE_ASSERTION, EXCEPTION_NONCONTINUABLE };
 
     setup_exception( ucontext, &rec );
@@ -2649,7 +2675,12 @@ static void abrt_handler( int signal, siginfo_t *siginfo, void *sigcontext )
  */
 static void quit_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 {
-    ucontext_t *ucontext = init_handler( sigcontext );
+    ucontext_t *ucontext;
+
+#ifdef __PS4_WINE__
+    if (ps4_foreign_signal( get_current_teb(), signal, siginfo, sigcontext )) return;
+#endif
+    ucontext = init_handler( sigcontext );
 
     if (!is_inside_syscall( RSP_sig(ucontext) )) user_mode_abort_thread( 0, get_syscall_frame() );
     abort_thread( 0 );
@@ -2663,7 +2694,12 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *sigcontext )
  */
 static void usr1_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 {
-    ucontext_t *ucontext = init_handler( sigcontext );
+    ucontext_t *ucontext;
+
+#ifdef __PS4_WINE__
+    if (ps4_foreign_signal( get_current_teb(), signal, siginfo, sigcontext )) return;
+#endif
+    ucontext = init_handler( sigcontext );
 
     if (is_inside_syscall( RSP_sig(ucontext) ))
     {
@@ -2733,7 +2769,12 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 {
     extern const void *__wine_syscall_dispatcher_prolog_end_ptr;
-    ucontext_t *ucontext = init_handler( sigcontext );
+    ucontext_t *ucontext;
+
+#ifdef __PS4_WINE__
+    if (ps4_foreign_signal( get_current_teb(), signal, siginfo, sigcontext )) return;
+#endif
+    ucontext = init_handler( sigcontext );
     struct syscall_frame *frame = get_syscall_frame();
 
     TRACE_(seh)("SIGSYS, rax %#llx, rip %#llx.\n", RAX_sig(ucontext), RIP_sig(ucontext));
