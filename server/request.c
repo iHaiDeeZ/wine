@@ -932,6 +932,12 @@ static void close_socket_timeout( void *arg )
 /* close the master socket and stop waiting for new clients */
 void close_master_socket( timeout_t timeout )
 {
+#ifdef __PS4_WINE__
+    /* the app's server serves for as long as the app runs */
+    fprintf( stderr, "wineserver: close_master_socket(%lld) from %p ignored\n", (long long)timeout,
+             __builtin_return_address( 0 ));
+    return;
+#endif
     if (master_socket)
     {
         release_object( master_socket );

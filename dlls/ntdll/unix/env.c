@@ -1538,6 +1538,9 @@ static WCHAR *build_command_line( WCHAR **wargv )
  */
 static void run_wineboot( WCHAR *env, SIZE_T size )
 {
+#ifdef __PS4_WINE__
+    return;  /* the package's prefix is set up already (the PC's wineboot made it) */
+#endif
     static const WCHAR eventW[] = {'\\','K','e','r','n','e','l','O','b','j','e','c','t','s',
         '\\','_','_','w','i','n','e','b','o','o','t','_','e','v','e','n','t',0};
     static const WCHAR appnameW[] = {'\\','?','?','\\','C',':','\\','w','i','n','d','o','w','s',
