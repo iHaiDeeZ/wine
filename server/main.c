@@ -38,6 +38,7 @@
 #include "object.h"
 #include "file.h"
 #include "thread.h"
+#include "process.h"
 #include "request.h"
 #include "unicode.h"
 
@@ -255,16 +256,14 @@ int ps4_wineserver_main( int client_fd )
     init_limits();
     sock_init();
     ps4_server_dir_init();
-    if (debug_level) fprintf( stderr, "wineserver: starting in-process
-" );
+    if (debug_level) fprintf( stderr, "wineserver: starting in-process\n" );
     set_current_time();
     init_memory();
     init_directories( load_intl_file() );
     init_threading();
     init_registry();
     if (!create_process( client_fd, NULL, 0, NULL, NULL, NULL, 0, NULL ))
-        fatal_error( "wineserver: could not create the first process
-" );
+        fatal_error( "wineserver: could not create the first process\n" );
     main_loop();
     return 0;
 }
