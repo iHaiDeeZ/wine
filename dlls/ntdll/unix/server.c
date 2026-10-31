@@ -1405,6 +1405,9 @@ extern int ps4_start_wineserver( void );
 static int server_connect(void)
 {
 #ifdef __PS4_WINE__
+    /* the prefix with its dosdevices links, then the server as a thread of this process */
+    initial_cwd = setup_config_dir();
+    fchdir( initial_cwd );
     return ps4_start_wineserver();
 #endif
     struct sockaddr_un addr;
