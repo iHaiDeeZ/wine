@@ -4408,7 +4408,10 @@ void virtual_map_user_shared_data(void)
     }
 #ifdef __PS4_WINE__
     /* 16 KiB host pages: the server's file is one host page (create_user_data_mapping), mapped whole,
-     * so it covers the syscall dispatcher pointer at 7ffe1000 too (signal_init_process): put it back */
+     * so it covers the syscall dispatcher pointer at 7ffe1000 too (signal_init_process), which every
+     * process shares. A new process has none yet here (signal_init_process comes later): the one in
+     * the file is kept. (v00.38: its 0 was written back, and wineboot's next system call went to
+     * address 0 when winemenubuilder, switched off, ended before setting its own.) */
     void *dispatcher = *(void **)((char *)user_shared_data + page_size);
 
     if ((res = server_get_unix_fd( section, 0, &fd, &needs_close, NULL, NULL )) ||
@@ -4418,7 +4421,7 @@ void virtual_map_user_shared_data(void)
         ERR( "failed to remap the process USD: %d\n", res );
         exit(1);
     }
-    *(void **)((char *)user_shared_data + page_size) = dispatcher;
+    if (dispatcher) *(void **)((char *)user_shared_data + page_size) = dispatcher;
 #else
     if ((res = server_get_unix_fd( section, 0, &fd, &needs_close, NULL, NULL )) ||
         (user_shared_data != mmap( user_shared_data, page_size, PROT_READ, MAP_SHARED|MAP_FIXED, fd, 0 )))

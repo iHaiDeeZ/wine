@@ -2943,6 +2943,10 @@ void signal_init_process(void)
     /* 16 KiB host pages: this page is part of the USD's, already mapped; a mapping of its own would
      * replace the USD too. virtual_map_user_shared_data() puts the pointer back after its remap. */
     mprotect( user_shared_data, PS4_HOST_PAGE_SIZE, PROT_READ | PROT_WRITE );
+    /* (shared by every process: the app is at the same address in all of them) */
+    if (*(void **)ptr && *(void **)ptr != (void *)__wine_syscall_dispatcher)
+        MESSAGE( "wineps4: syscall dispatcher %p here, %p in the shared page\n",
+                 (void *)__wine_syscall_dispatcher, *(void **)ptr );
 #else
     anon_mmap_fixed( ptr, page_size, PROT_READ | PROT_WRITE, 0 );
 #endif
