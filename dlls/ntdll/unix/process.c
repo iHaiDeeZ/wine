@@ -448,10 +448,12 @@ static pid_t ps4_spawn_loader( const RTL_USER_PROCESS_PARAMETERS *params, int so
             if (!strncmp( environ[i], replaced[k], strlen( replaced[k] ))) break;
         if (k == ARRAY_SIZE(replaced) || (k == 3 && !winedebug)) envp[n++] = environ[i];
     }
-    envp[n++] = socket_env;
-    envp[n++] = reserve_env;
-    envp[n++] = noexec_env;
-    if (winedebug) envp[n++] = winedebug;
+    /* (the child reads only malloc'd memory: see ps4_spawn) */
+    k = n;  /* the ones made here, freed below */
+    envp[n++] = strdup( socket_env );
+    envp[n++] = strdup( reserve_env );
+    envp[n++] = strdup( noexec_env );
+    if (winedebug) envp[n++] = strdup( winedebug );
     envp[n] = NULL;
 
     argv = build_argv( &params->CommandLine, 2 );
@@ -459,6 +461,7 @@ static pid_t ps4_spawn_loader( const RTL_USER_PROCESS_PARAMETERS *params, int so
     pid = ps4_spawn( argv[1], argv + 1, envp, stdin_fd, stdout_fd );
     if (pid == -1) MESSAGE( "wineps4: cannot start %s: %s\n", argv[2] ? argv[2] : "?", strerror( errno ));
     free( argv );
+    for (i = k; envp[i]; i++) free( envp[i] );  /* the ones made above (the others are environ's) */
     free( envp );
     if (null_fd != -1) close( null_fd );
     return pid;
