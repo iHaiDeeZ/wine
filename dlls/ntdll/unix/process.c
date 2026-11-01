@@ -416,10 +416,18 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
         isatty(1) && is_unix_console_handle( params->hStdOutput ))
         stdout_fd = 1;
 
+#ifdef __PS4_WINE__
+    /* one fork: an orphaned grandchild can't exec on the PS4 */
+    if (!(pid = fork()))  /* child */
+    {
+        if (1)
+        {
+#else
     if (!(pid = fork()))  /* child */
     {
         if (!(pid = fork()))  /* grandchild */
         {
+#endif
             if ((peb->ProcessParameters && params->ProcessGroupId != peb->ProcessParameters->ProcessGroupId) ||
                 params->ConsoleHandle == CONSOLE_HANDLE_ALLOC ||
                 params->ConsoleHandle == CONSOLE_HANDLE_ALLOC_NO_WINDOW ||
@@ -448,6 +456,11 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
         _exit(pid == -1);
     }
 
+#ifdef __PS4_WINE__
+    /* the child is the new process: reap the ones that ended since */
+    if (pid == -1) status = STATUS_NO_MEMORY;
+    while (waitpid( -1, NULL, WNOHANG ) > 0) ;
+#else
     if (pid != -1)
     {
         /* reap child */
@@ -457,6 +470,7 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
         } while (wret < 0 && errno == EINTR);
     }
     else status = STATUS_NO_MEMORY;
+#endif
 
     if (stdin_fd != -1 && stdin_fd != 0) close( stdin_fd );
     if (stdout_fd != -1 && stdout_fd != 1) close( stdout_fd );

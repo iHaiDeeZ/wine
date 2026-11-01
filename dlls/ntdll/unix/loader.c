@@ -535,6 +535,7 @@ static NTSTATUS loader_exec( char **argv, WORD machine )
     /* the app is the loader: a program process of it (port/ps4_main.c, WINESERVERSOCKET) */
     argv[1] = (char *)"/app0/wineps4.bin";
     execv( argv[1], argv + 1 );
+    MESSAGE( "wineps4: exec %s for %s failed: %s\n", argv[1], argv[2] ? argv[2] : "?", strerror( errno ));
     return STATUS_INVALID_IMAGE_FORMAT;
 #endif
 
