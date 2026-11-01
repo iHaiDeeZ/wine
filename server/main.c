@@ -260,8 +260,10 @@ int ps4_wineserver_main( int client_fd )
     if (client_fd < 0)
     {
         /* the app's server: every program connects to its socket; it stays when none runs */
+        extern void ps4_input_init(void);
         master_socket_timeout = TIMEOUT_INFINITE;
         open_master_socket();
+        ps4_input_init();
     }
     else ps4_server_dir_init();
     if (debug_level) fprintf( stderr, "wineserver: starting in-process\n" );

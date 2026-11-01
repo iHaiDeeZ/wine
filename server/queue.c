@@ -4215,3 +4215,7 @@ DECL_HANDLER(set_keyboard_repeat)
 
     release_object( desktop );
 }
+
+#ifdef __PS4_WINE__
+#include "ps4_input.inc"
+#endif
