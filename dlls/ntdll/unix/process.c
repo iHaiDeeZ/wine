@@ -400,6 +400,17 @@ static BOOL is_unix_console_handle( HANDLE handle )
 /***********************************************************************
  *           spawn_process
  */
+#ifdef __PS4_WINE__
+static pid_t ps4_spawn_pid;  /* the last child, for NtCreateUserProcess's report when it fails */
+
+static void ps4_spawn_step( const char *step )
+{
+    char line[128];
+    int len = snprintf( line, sizeof(line), "wineps4: child %d: %s\n", (int)getpid(), step );
+    write( 2, line, len );
+}
+#endif
+
 static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int socketfd,
                                int unixdir, char *winedebug, const struct pe_image_info *pe_info )
 {
@@ -422,6 +433,7 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
     {
         if (1)
         {
+            ps4_spawn_step( "forked" );
 #else
     if (!(pid = fork()))  /* child */
     {
@@ -449,6 +461,9 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
             }
             argv = build_argv( &params->CommandLine, 2 );
 
+#ifdef __PS4_WINE__
+            ps4_spawn_step( "exec" );
+#endif
             exec_wineloader( argv, socketfd, pe_info );
             _exit(1);
         }
@@ -459,6 +474,7 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
 #ifdef __PS4_WINE__
     /* the child is the new process: reap the ones that ended since */
     if (pid == -1) status = STATUS_NO_MEMORY;
+    ps4_spawn_pid = pid;
     while (waitpid( -1, NULL, WNOHANG ) > 0) ;
 #else
     if (pid != -1)
@@ -916,6 +932,16 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
 
     if (!success)
     {
+#ifdef __PS4_WINE__
+        {
+            int wstatus = 0;
+            pid_t got = waitpid( ps4_spawn_pid, &wstatus, WNOHANG );
+            MESSAGE( "wineps4: %s did not start (exit code %#x): child %d %s %d\n", debugstr_us(&path), status,
+                     (int)ps4_spawn_pid, got <= 0 ? "still there, status" :
+                     WIFSIGNALED( wstatus ) ? "killed by signal" : "exited with",
+                     got <= 0 ? 0 : WIFSIGNALED( wstatus ) ? WTERMSIG( wstatus ) : WEXITSTATUS( wstatus ));
+        }
+#endif
         if (!status) status = STATUS_INTERNAL_ERROR;
         goto done;
     }
