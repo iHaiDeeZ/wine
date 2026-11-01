@@ -460,6 +460,7 @@ static pid_t ps4_spawn_loader( const RTL_USER_PROCESS_PARAMETERS *params, int so
     argv[1] = (char *)"/app0/wineps4.bin";  /* the app is the loader (see loader_exec) */
     pid = ps4_spawn( argv[1], argv + 1, envp, stdin_fd, stdout_fd );
     if (pid == -1) MESSAGE( "wineps4: cannot start %s: %s\n", argv[2] ? argv[2] : "?", strerror( errno ));
+    else MESSAGE( "wineps4: %s started (process %d)\n", argv[2] ? argv[2] : "?", (int)pid );
     free( argv );
     for (i = k; envp[i]; i++) free( envp[i] );  /* the ones made above (the others are environ's) */
     free( envp );
