@@ -21,7 +21,7 @@
 WINE_DEFAULT_DEBUG_CHANNEL(ps4drv);
 
 /* one monitor: the desktop's screen; the taskbar at its bottom is not in the work area */
-#define TASKBAR_HEIGHT 48
+#define TASKBAR_HEIGHT 60
 
 UINT PS4DRV_UpdateDisplayDevices( const struct gdi_device_manager *manager, void *param )
 {
