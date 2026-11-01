@@ -865,7 +865,21 @@ NTSTATUS unwind_builtin_dll( void *args )
     DISPATCHER_CONTEXT *dispatch = params->dispatch;
     CONTEXT *context = params->context;
     struct dwarf_eh_bases bases;
-    const struct dwarf_fde *fde = _Unwind_Find_FDE( (void *)(context->Rip - 1), &bases );
+    const struct dwarf_fde *fde;
+
+#ifdef __PS4_WINE__
+    {
+        /* the app is the only Unix image with unwind tables (its code is below its .eh_frame), and
+         * libunwind looks through all of .eh_frame, one entry at a time, for any other address */
+        extern char __text_start[], __eh_frame_start[];
+        if (context->Rip - 1 < (ULONG_PTR)__text_start || context->Rip - 1 >= (ULONG_PTR)__eh_frame_start)
+        {
+            WARN( "no unwind information for %p\n", (void *)context->Rip );
+            return STATUS_UNSUCCESSFUL;
+        }
+    }
+#endif
+    fde = _Unwind_Find_FDE( (void *)(context->Rip - 1), &bases );
 
     if (fde)
         return dwarf_virtual_unwind( context->Rip, &dispatch->EstablisherFrame, context, fde,

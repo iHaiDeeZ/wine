@@ -2126,3 +2126,28 @@ DECL_HANDLER(list_processes)
         }
     }
 }
+
+#ifdef __PS4_WINE__
+/* WinePS4: the desktop is about to end (closed from its Power menu): every program process is
+ * killed now. They are processes of the app's own making, which the PS4 doesn't end with it (left
+ * running, the PS4 hung while closing the app). The desktop waits for the pids listed here to be
+ * gone (port/ps4_main.c, ps4_end_programs). */
+int ps4_ended_pids[256];
+int ps4_ended_count;
+int ps4_end_done;
+
+void ps4_end_programs_now(void)
+{
+    struct process *process;
+    int n = 0;
+
+    LIST_FOR_EACH_ENTRY( process, &process_list, struct process, entry )
+    {
+        if (process->unix_pid <= 0 || process->unix_pid == getpid()) continue;
+        kill( process->unix_pid, SIGKILL );
+        if (n < 256) ps4_ended_pids[n++] = process->unix_pid;
+    }
+    ps4_ended_count = n;
+    __atomic_store_n( &ps4_end_done, 1, __ATOMIC_RELEASE );
+}
+#endif
