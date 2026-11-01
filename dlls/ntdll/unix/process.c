@@ -412,7 +412,7 @@ static void ps4_spawn_step( const char *step )
 #endif
 
 #ifdef __PS4_WINE__
-extern pid_t ps4_spawn( const char *path, char **argv, char **envp, int fd0, int fd1 );
+extern pid_t ps4_spawn_program( const char *path, char **argv, char **envp, int fd0, int fd1, int server_fd );
 extern char **environ;
 
 /* what the child of spawn_process does up to exec_wineloader, done here: the child of ps4_spawn
@@ -458,7 +458,8 @@ static pid_t ps4_spawn_loader( const RTL_USER_PROCESS_PARAMETERS *params, int so
 
     argv = build_argv( &params->CommandLine, 2 );
     argv[1] = (char *)"/app0/wineps4.bin";  /* the app is the loader (see loader_exec) */
-    pid = ps4_spawn( argv[1], argv + 1, envp, stdin_fd, stdout_fd );
+    /* (started by the desktop, which collects it: port/ps4_spawn_desk.c) */
+    pid = ps4_spawn_program( argv[1], argv + 1, envp, stdin_fd, stdout_fd, socketfd );
     if (pid == -1) MESSAGE( "wineps4: cannot start %s: %s\n", argv[2] ? argv[2] : "?", strerror( errno ));
     else MESSAGE( "wineps4: %s started (process %d)\n", argv[2] ? argv[2] : "?", (int)pid );
     free( argv );
