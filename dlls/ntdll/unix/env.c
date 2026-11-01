@@ -1539,10 +1539,11 @@ static WCHAR *build_command_line( WCHAR **wargv )
 static void run_wineboot( WCHAR *env, SIZE_T size )
 {
 #ifdef __PS4_WINE__
-    /* the package's prefix is set up already (the PC's wineboot made it); the shared data
-     * page (SystemCall = 1 and the cpu info) is filled here, before PE code runs */
+    /* the shared data page (SystemCall = 1 and the cpu info) is filled here, before PE code runs,
+     * also when the boot is done already. The desktop starts wineboot itself (WINEPS4_BOOT): that
+     * one doesn't start another. */
     virtual_init_user_shared_data();
-    return;
+    if (getenv( "WINEPS4_BOOT" )) return;
 #endif
     static const WCHAR eventW[] = {'\\','K','e','r','n','e','l','O','b','j','e','c','t','s',
         '\\','_','_','w','i','n','e','b','o','o','t','_','e','v','e','n','t',0};

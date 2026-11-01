@@ -420,7 +420,7 @@ extern char **environ;
 static pid_t ps4_spawn_loader( const RTL_USER_PROCESS_PARAMETERS *params, int socketfd, char *winedebug,
                                const struct pe_image_info *pe_info, int stdin_fd, int stdout_fd )
 {
-    static const char *const replaced[] = { "WINESERVERSOCKET=", "WINEPRELOADRESERVE=", "WINELOADERNOEXEC=", "WINEDEBUG=" };
+    static const char *const replaced[] = { "WINESERVERSOCKET=", "WINEPRELOADRESERVE=", "WINELOADERNOEXEC=", "WINEDEBUG=", "WINEPS4_BOOT=" };
     ULONGLONG res_start = pe_info->base, res_end = pe_info->base + pe_info->map_size;
     char socket_env[64], reserve_env[64], noexec_env[] = "WINELOADERNOEXEC=1";
     char **argv, **envp;
