@@ -423,7 +423,7 @@ static pid_t ps4_spawn_loader( const RTL_USER_PROCESS_PARAMETERS *params, int so
     static const char *const replaced[] = { "WINESERVERSOCKET=", "WINEPRELOADRESERVE=", "WINELOADERNOEXEC=", "WINEDEBUG=", "WINEPS4_BOOT=" };
     ULONGLONG res_start = pe_info->base, res_end = pe_info->base + pe_info->map_size;
     char socket_env[64], reserve_env[64], noexec_env[] = "WINELOADERNOEXEC=1";
-    char **argv, **envp;
+    char **argv, **envp, *image = NULL;
     int null_fd = -1, count = 0, n = 0, i, k;
     pid_t pid;
 
@@ -458,11 +458,24 @@ static pid_t ps4_spawn_loader( const RTL_USER_PROCESS_PARAMETERS *params, int so
 
     argv = build_argv( &params->CommandLine, 2 );
     argv[1] = (char *)"/app0/wineps4.bin";  /* the app is the loader (see loader_exec) */
+    /* the program, as the desktop names it (wine.log, Task Manager, its icon): the image's path, as
+     * the command line's first word can be cut at a space ("C:\Program" for an unquoted
+     * "C:\Program Files (x86)\...") */
+    if (argv[2] && params->ImagePathName.Length && (image = malloc( params->ImagePathName.Length * 3 / sizeof(WCHAR) + 1 )))
+    {
+        const WCHAR *name = params->ImagePathName.Buffer;
+        DWORD len = params->ImagePathName.Length / sizeof(WCHAR);
+
+        if (len > 4 && name[0] == '\\' && name[1] == '?' && name[2] == '?' && name[3] == '\\') name += 4, len -= 4;
+        image[ntdll_wcstoumbs( name, len, image, len * 3, FALSE )] = 0;
+        argv[2] = image;
+    }
     /* (started by the desktop, which collects it: port/ps4_spawn_desk.c) */
     pid = ps4_spawn_program( argv[1], argv + 1, envp, stdin_fd, stdout_fd, socketfd );
     if (pid == -1) MESSAGE( "wineps4: cannot start %s: %s\n", argv[2] ? argv[2] : "?", strerror( errno ));
     else MESSAGE( "wineps4: %s started (process %d)\n", argv[2] ? argv[2] : "?", (int)pid );
     free( argv );
+    free( image );
     for (i = k; envp[i]; i++) free( envp[i] );  /* the ones made above (the others are environ's) */
     free( envp );
     if (null_fd != -1) close( null_fd );
