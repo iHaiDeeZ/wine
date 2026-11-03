@@ -619,6 +619,12 @@ static void import_certs_from_path(LPCSTR path, BOOL allow_dir)
 }
 
 static const char * const CRYPT_knownLocations[] = {
+#ifdef __PS4_WINE__
+ /* WinePS4: the console has no certificate store: a newer list put in the app's data folder, or
+  * Mozilla's, in the package (app/certs) */
+ "/data/WinePS4/ca-certificates.crt",
+ "/app0/wine/share/ca-certificates.crt",
+#endif
  "/etc/ssl/certs/ca-certificates.crt",
  "/etc/ssl/certs",
  "/etc/pki/tls/certs/ca-bundle.crt",
