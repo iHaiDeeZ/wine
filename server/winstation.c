@@ -445,14 +445,21 @@ static void add_desktop_thread( struct desktop *desktop, struct thread *thread )
 /* remove a user of the desktop and start the close timeout if necessary */
 static void remove_desktop_user( struct desktop *desktop, struct thread *thread )
 {
+#ifndef __PS4_WINE__
     struct process *process;
+#endif
 
     assert( desktop->users > 0 );
     desktop->users--;
 
+#ifdef __PS4_WINE__
+    /* WinePS4 starts explorer.exe with Windows and keeps it: a program's first window otherwise
+     * waited for a new explorer.exe (and its rpcss.exe) every time the last one had closed */
+#else
     /* if we have one remaining user, it has to be the manager of the desktop window */
     if ((process = get_top_window_owner( desktop )) && desktop->users == process->running_threads && !desktop->close_timeout)
         desktop->close_timeout = add_timeout_user( -TICKS_PER_SEC, close_desktop_timeout, desktop );
+#endif
 }
 
 /* remove a thread from the list of threads attached to a desktop */
