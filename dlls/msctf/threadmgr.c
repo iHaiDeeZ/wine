@@ -33,6 +33,7 @@
 #include "olectl.h"
 
 #include "msctf.h"
+#include "ntuser.h"
 #include "msctf_internal.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(msctf);
@@ -363,6 +364,23 @@ static HRESULT WINAPI ThreadMgr_GetFocus(ITfThreadMgrEx *iface, ITfDocumentMgr *
     return S_OK;
 }
 
+/* WinePS4: the PS4's keyboard opens for a text field clicked in a program. Chromium (Steam's web
+ * helper) focuses a document whose context has a text store for a text field, one without for the
+ * rest of a page: which one, to the display driver (wineps4.drv's NotifyIMEStatus, PS4_TEXT_STATUS in
+ * port/include/ps4_display.h), then the desktop */
+static void ps4_text_focus(ITfDocumentMgr *docmgr)
+{
+    ITfContext *context = NULL;
+    int kind = 0;
+
+    if (docmgr && SUCCEEDED(ITfDocumentMgr_GetTop(docmgr, &context)) && context)
+    {
+        kind = Context_TextKind(context);
+        ITfContext_Release(context);
+    }
+    NtUserNotifyIMEStatus(GetFocus(), 0x57505300 | kind);
+}
+
 static HRESULT WINAPI ThreadMgr_SetFocus(ITfThreadMgrEx *iface, ITfDocumentMgr *pdimFocus)
 {
     ThreadMgr *This = impl_from_ITfThreadMgrEx(iface);
@@ -381,6 +399,7 @@ static HRESULT WINAPI ThreadMgr_SetFocus(ITfThreadMgrEx *iface, ITfDocumentMgr *
         ITfDocumentMgr_Release(This->focus);
 
     This->focus = check;
+    ps4_text_focus(check);
     return S_OK;
 }
 

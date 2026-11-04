@@ -1112,6 +1112,30 @@ HRESULT Context_Initialize(ITfContext *iface, ITfDocumentMgr *manager)
     return S_OK;
 }
 
+/* WinePS4: what a context takes, for the PS4's keyboard (threadmgr.c): 0 no text (no text store, or a
+ * read-only one), 1 text, 2 a password (Chromium disables the keyboard of a password field's context) */
+int Context_TextKind(ITfContext *iface)
+{
+    Context *This = impl_from_ITfContext(iface);
+    TS_STATUS status = {0};
+    ITfCompartment *compartment;
+    VARIANT value;
+    int kind = 1;
+
+    if (!This->pITextStoreACP) return 0;
+    if (SUCCEEDED(ITextStoreACP_GetStatus(This->pITextStoreACP, &status)) && (status.dwDynamicFlags & TS_SD_READONLY))
+        return 0;
+    if (SUCCEEDED(ITfCompartmentMgr_GetCompartment(This->CompartmentMgr, &GUID_COMPARTMENT_KEYBOARD_DISABLED, &compartment)))
+    {
+        VariantInit(&value);
+        if (SUCCEEDED(ITfCompartment_GetValue(compartment, &value)) && V_VT(&value) == VT_I4 && V_I4(&value))
+            kind = 2;
+        VariantClear(&value);
+        ITfCompartment_Release(compartment);
+    }
+    return kind;
+}
+
 HRESULT Context_Uninitialize(ITfContext *iface)
 {
     Context *This = impl_from_ITfContext(iface);
