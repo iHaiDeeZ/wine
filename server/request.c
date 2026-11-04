@@ -289,11 +289,19 @@ static void send_reply( union generic_reply *reply )
 }
 
 /* call a request handler */
+#ifdef __PS4_WINE__
+extern unsigned int ps4_request_seq;
+#endif
+
 static void call_req_handler( struct thread *thread )
 {
     union generic_reply reply;
     enum request req = thread->req.request_header.req;
 
+#ifdef __PS4_WINE__
+    ps4_request_seq++;
+    thread->ps4_requests++;
+#endif
     current = thread;
     current->reply_size = 0;
     clear_error();

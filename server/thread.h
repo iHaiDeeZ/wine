@@ -76,6 +76,9 @@ struct thread
     struct fd             *reply_fd;      /* fd to send a reply to a client */
     struct fd             *wait_fd;       /* fd to use to wake a sleeping client */
     enum run_state         state;         /* running state */
+#ifdef __PS4_WINE__
+    unsigned int           ps4_requests;  /* requests made so far (a file lent to it: fd.c) */
+#endif
     int                    exit_code;     /* thread exit code */
     int                    unix_pid;      /* Unix pid of client */
     int                    unix_tid;      /* Unix tid of client */

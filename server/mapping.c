@@ -324,6 +324,10 @@ int grow_file( int unix_fd, file_pos_t new_size )
     return 0;
 }
 
+#ifdef __PS4_WINE__
+extern void ps4_park_all( void );  /* fd.c: the files wineserver holds closed for the app's budget */
+#endif
+
 /* simplified version of mkstemps() */
 static int make_temp_file( char name[16] )
 {
@@ -335,6 +339,14 @@ static int make_temp_file( char name[16] )
     {
         snprintf( name, 16, "tmpmap-%08x", value );
         fd = open( name, O_RDWR | O_CREAT | O_EXCL, 0600 );
+#ifdef __PS4_WINE__
+        if (fd == -1 && (errno == EMFILE || errno == ENFILE))  /* (the PS4's budget of open files is out) */
+        {
+            ps4_park_all();
+            fd = open( name, O_RDWR | O_CREAT | O_EXCL, 0600 );
+            if (fd == -1 && (errno == EMFILE || errno == ENFILE)) break;
+        }
+#endif
     }
     return fd;
 }
