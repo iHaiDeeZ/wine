@@ -88,6 +88,19 @@
 
 #include "unix_private.h"
 
+#ifdef __PS4_WINE__
+/* WinePS4: the PS4's kernel is FreeBSD's: its interface ioctls by its numbers (the C library's
+ * headers have Linux's; its struct ifreq has the flags and the MTU where FreeBSD's has them), made
+ * with the raw system call, and the link level from SIOCGIFCONF (port/ps4_ifaddrs.c) */
+#undef SIOCGIFFLAGS
+#define SIOCGIFFLAGS 0xc0206911ul
+#undef SIOCGIFMTU
+#define SIOCGIFMTU 0xc0206933ul
+extern int ps4_ioctl( int fd, unsigned long request, void *arg );
+extern int ps4_if_link_info( const char *name, unsigned char *type, unsigned char *addr, unsigned int *len );
+#define ioctl( fd, request, arg ) ps4_ioctl( fd, request, arg )
+#endif
+
 WINE_DEFAULT_DEBUG_CHANNEL(nsi);
 
 struct if_entry
@@ -125,7 +138,32 @@ static struct if_entry *find_entry_from_luid( const NET_LUID *luid )
     return NULL;
 }
 
-#if defined (SIOCGIFHWADDR) && defined (HAVE_STRUCT_IFREQ_IFR_HWADDR)
+#ifdef __PS4_WINE__
+
+static NTSTATUS if_get_physical( const char *name, UINT *type, IF_PHYSICAL_ADDRESS *phys_addr )
+{
+    unsigned char sdl_type = 0, addr[16];
+    unsigned int len = 0;
+
+    *type = MIB_IF_TYPE_OTHER;
+    memset( phys_addr, 0, sizeof(*phys_addr) );
+    if (!ps4_if_link_info( name, &sdl_type, addr, &len )) return STATUS_DEVICE_DATA_ERROR;
+    switch (sdl_type)  /* FreeBSD's IFT_* */
+    {
+    case 0x06: *type = MIB_IF_TYPE_ETHERNET; break;
+    case 0x17: *type = MIB_IF_TYPE_PPP; break;
+    case 0x18: *type = MIB_IF_TYPE_LOOPBACK; break;
+    case 0x47: *type = IF_TYPE_IEEE80211; break;
+    }
+    if (len <= sizeof(phys_addr->Address))
+    {
+        phys_addr->Length = len;
+        memcpy( phys_addr->Address, addr, len );
+    }
+    return STATUS_SUCCESS;
+}
+
+#elif defined (SIOCGIFHWADDR) && defined (HAVE_STRUCT_IFREQ_IFR_HWADDR)
 static NTSTATUS if_get_physical( const char *name, UINT *type, IF_PHYSICAL_ADDRESS *phys_addr )
 {
     int fd, size, i;
@@ -375,6 +413,9 @@ static void ifinfo_fill_dynamic( struct if_entry *entry, struct nsi_ndis_ifinfo_
 
     if (!ioctl( fd, SIOCGIFMTU, &req )) data->mtu = req.ifr_mtu;
     else data->mtu = 0;
+#ifdef __PS4_WINE__
+    data->rcv_speed = data->xmit_speed = 1000000000;  /* (no counters here; programs look for 1 Mbit/s at least) */
+#endif
 
     close( fd );
 
