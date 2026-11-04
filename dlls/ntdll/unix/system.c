@@ -2571,6 +2571,14 @@ static void get_performance_info( SYSTEM_PERFORMANCE_INFORMATION *info )
         }
 #endif
     }
+#elif defined(__PS4__)
+    {
+        /* WinePS4: the app's direct memory, and what's free of it and of the flexible memory
+         * (port/ps4_wine_vm.c); neither branch above is built here, and programs saw none free
+         * (Chromium was in critical memory pressure all the time) */
+        extern void ps4_vm_memory_status( unsigned long long *total, unsigned long long *avail );
+        ps4_vm_memory_status( &totalram, &freeram );
+    }
 #endif
 
     /* Titan Quest refuses to run if TotalPageFile <= TotalPhys */
