@@ -165,6 +165,17 @@ struct ip6stat {
 
 WINE_DEFAULT_DEBUG_CHANNEL(nsi);
 
+#ifdef __PS4_WINE__
+/* WinePS4: the routes from FreeBSD's routing sysctl, or from the interfaces and the PS4's gateway
+ * (port/ps4_ifaddrs.c) */
+struct ps4_route
+{
+    unsigned int prefix, next_hop;  /* network byte order */
+    unsigned int prefix_len, if_index, gateway;
+};
+extern int ps4_ipv4_routes( struct ps4_route *routes, int max );
+#endif
+
 static inline UINT nsi_popcount( UINT m )
 {
 #ifdef HAVE___BUILTIN_POPCOUNT
@@ -1691,6 +1702,32 @@ static NTSTATUS ipv4_forward_enumerate_all( void *key_data, UINT key_size, void 
             num++;
         }
         free( buf );
+    }
+#elif defined(__PS4_WINE__)
+    {
+        struct ps4_route routes[64];
+        int i, n = ps4_ipv4_routes( routes, ARRAY_SIZE(routes) );
+
+        for (i = 0; i < n; i++)
+        {
+            entry.if_index = routes[i].if_index;
+            if (!convert_index_to_luid( entry.if_index, &entry.luid )) continue;
+            entry.prefix.s_addr = routes[i].prefix;
+            entry.prefix_len = routes[i].prefix_len;
+            entry.next_hop.s_addr = routes[i].next_hop;
+            entry.metric = 0;
+            entry.protocol = routes[i].gateway ? MIB_IPPROTO_NETMGMT : MIB_IPPROTO_LOCAL;
+            entry.loopback = entry.protocol == MIB_IPPROTO_LOCAL && entry.prefix_len == 32;
+            if (num < *count)
+            {
+                ipv4_forward_fill_entry( &entry, key_data, rw_data, dynamic_data, static_data );
+                key_data = (BYTE *)key_data + key_size;
+                rw_data = (BYTE *)rw_data + rw_size;
+                dynamic_data = (BYTE *)dynamic_data + dynamic_size;
+                static_data = (BYTE *)static_data + static_size;
+            }
+            num++;
+        }
     }
 #else
     FIXME( "not implemented\n" );
