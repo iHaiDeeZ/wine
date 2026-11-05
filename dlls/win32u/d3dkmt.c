@@ -502,6 +502,12 @@ static void d3dkmt_init_vulkan(void)
 static struct vulkan_instance *get_d3dkmt_vulkan_instance(void)
 {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
+#ifdef __PS4__
+    /* WinePS4: no Vulkan instance for the display devices and the adapters D3DKMT tells of: on the PS4
+     * that opens the GPU (RADV, linked into the app) in every process that asks, Steam's and explorer's
+     * among them; DXVK asks Vulkan for its devices itself */
+    return NULL;
+#endif
     pthread_once( &once, d3dkmt_init_vulkan );
     return d3dkmt_vulkan_instance;
 }
