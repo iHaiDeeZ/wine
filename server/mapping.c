@@ -320,6 +320,10 @@ int grow_file( int unix_fd, file_pos_t new_size )
         ftruncate( unix_fd, size );
         return 1;
     }
+#ifdef __PS4_WINE__
+    /* PS4: shared memory (ps4_anon_shm) takes no pwrite() (ESPIPE) but grows with ftruncate() */
+    if ((errno == ESPIPE || errno == EOPNOTSUPP) && !ftruncate( unix_fd, size )) return 1;
+#endif
     file_set_error();
     return 0;
 }
@@ -632,6 +636,22 @@ static int find_committed_range( struct memory_view *view, file_pos_t start, mem
     return 0;
 }
 
+#ifdef __PS4_WINE__
+/* PS4: the temp file is shared memory (ps4_anon_shm), which takes no pwrite(): copy through a mapping */
+static int write_temp_file( int fd, const void *buffer, size_t size, off_t pos )
+{
+    off_t start = pos & ~(off_t)(PS4_HOST_PAGE_SIZE - 1);
+    size_t len = pos - start + size;
+    char *ptr;
+
+    if (pwrite( fd, buffer, size, pos ) == size) return 1;
+    if ((ptr = mmap( NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, start )) == MAP_FAILED) return 0;
+    memcpy( ptr + (pos - start), buffer, size );
+    munmap( ptr, len );
+    return 1;
+}
+#endif
+
 /* allocate and fill the temp file for a shared PE image mapping */
 static int build_shared_mapping( struct mapping *mapping, size_t align_mask, int fd,
                                  IMAGE_SECTION_HEADER *sec, unsigned int nb_sec )
@@ -694,7 +714,11 @@ static int build_shared_mapping( struct mapping *mapping, size_t align_mask, int
             toread -= res;
             read_pos += res;
         }
+#ifdef __PS4_WINE__
+        if (!write_temp_file( shared_fd, buffer, file_size, write_pos )) goto error;
+#else
         if (pwrite( shared_fd, buffer, file_size, write_pos ) != file_size) goto error;
+#endif
     }
 
     if (!(shared = alloc_object( &shared_map_ops ))) goto error;

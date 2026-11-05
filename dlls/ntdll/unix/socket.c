@@ -2076,6 +2076,9 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
 
             if (setsockopt( fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(int) ) < 0)
             {
+#ifdef __PS4__
+                ps4_log_refused_option( SOL_SOCKET, SO_KEEPALIVE, sizeof(int), errno );
+#endif
                 status = STATUS_INVALID_PARAMETER;
                 break;
             }
@@ -2087,8 +2090,15 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
 
                 if (setsockopt( fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(int) ) < 0)
                 {
+#ifdef __PS4__
+                    /* WinePS4: keepalive stays on at the kernel's own timing. Steam asserted "Unable to set
+                     * default socket options, error 10022" for each socket through v00.60, and no option
+                     * do_setsockopt sets was refused: these go past it (logged once each) */
+                    ps4_log_refused_option( IPPROTO_TCP, TCP_KEEPIDLE, sizeof(int), errno );
+#else
                     status = STATUS_INVALID_PARAMETER;
                     break;
+#endif
                 }
 #else
                 FIXME("ignoring keepalive timeout\n");
@@ -2101,7 +2111,11 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
                 int interval = max( 1, (k->keepaliveinterval + 500) / 1000 );
 
                 if (setsockopt( fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(int) ) < 0)
+#ifdef __PS4__
+                    ps4_log_refused_option( IPPROTO_TCP, TCP_KEEPINTVL, sizeof(int), errno );
+#else
                     status = STATUS_INVALID_PARAMETER;
+#endif
 #else
                 FIXME("ignoring keepalive interval\n");
 #endif
@@ -2588,6 +2602,15 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
             }
 
             ret = setsockopt( fd, IPPROTO_IPV6, IPV6_V6ONLY, in_buffer, in_size );
+#ifdef __PS4__
+            if (ret)
+            {
+                const int error = errno;
+
+                ps4_log_refused_option( IPPROTO_IPV6, IPV6_V6ONLY, in_size, error );
+                errno = error;
+            }
+#endif
             status = ret ? sock_errno_to_status( errno ) : STATUS_SUCCESS;
             break;
         }

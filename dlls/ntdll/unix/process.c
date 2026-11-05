@@ -888,6 +888,9 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     const PS_ATTRIBUTE *handles_attr = NULL, *jobs_attr = NULL;
     data_size_t handles_size, jobs_size;
     obj_handle_t *handles, *jobs;
+#ifdef __PS4_WINE__
+    BOOL refused = FALSE;
+#endif
 
     if (thread_flags & THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER)
     {
@@ -956,6 +959,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     if (ps4_refused_program( unix_name, &params->CommandLine ))
     {
         status = STATUS_ACCESS_DENIED;
+        refused = TRUE;
         goto done;
     }
 #endif
@@ -1162,6 +1166,11 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     status = STATUS_SUCCESS;
 
 done:
+#ifdef __PS4_WINE__
+    /* (a refused program was logged where it was refused) */
+    if (status && !refused)
+        ERR( "wineps4: starting %s failed: %#x\n", debugstr_us( &path ), status );
+#endif
     if (file_handle) NtClose( file_handle );
     if (process_info) NtClose( process_info );
     if (process_handle) NtClose( process_handle );

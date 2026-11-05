@@ -2410,6 +2410,23 @@ static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start
 }
 
 
+#ifdef __PS4_WINE__
+/* PS4: host pages are 16 KiB. A shared section that does not fill host pages of its own cannot be
+ * mapped shared, so it gets a private copy like .data: its data is not shared between processes
+ * (a 'one instance' counter in it reads 0 in every process). Skips its room in the shared file. */
+static BOOL ps4_private_shared_section( const IMAGE_SECTION_HEADER *sec, SIZE_T map_size, off_t *pos,
+                                        const UNICODE_STRING *nt_name )
+{
+    if (!(sec->VirtualAddress & host_page_mask) && !(map_size & host_page_mask) && !(*pos & host_page_mask))
+        return FALSE;
+    FIXME_(module)( "%s shared section %.8s at %x is not 16 KiB aligned: private copy\n",
+                    debugstr_us(nt_name), sec->Name, (int)sec->VirtualAddress );
+    *pos += map_size;
+    return TRUE;
+}
+#endif
+
+
 /***********************************************************************
  *           get_committed_size
  *
@@ -3121,7 +3138,11 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         }
 
         if ((sec[i].Characteristics & IMAGE_SCN_MEM_SHARED) &&
-            (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE))
+            (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)
+#ifdef __PS4_WINE__
+            && !ps4_private_shared_section( &sec[i], map_size, &pos, nt_name )
+#endif
+            )
         {
             TRACE_(module)( "%s mapping shared section %.8s at %p off %x (%x) size %lx (%lx) flags %x\n",
                             debugstr_us(nt_name), sec[i].Name, ptr + sec[i].VirtualAddress,
