@@ -800,13 +800,14 @@ static BOOL ps4_has_switch( const WCHAR *line, DWORD len, const char *name )
  * among them. Its first process gets the switches that keep all of it in one (Settings > Apps, on
  * by default): the command line with them (malloc'd), or NULL. Its GPU shader caches stay off the
  * disk: half a dozen caches of five files each, open all the time, out of the ~250 files the PS4 lets
- * the whole app have (v00.56: the budget ran out and the web helper died), with no GPU to fill them. */
+ * the whole app have (v00.56: the budget ran out and the web helper died), with no GPU to fill them.
+ * And it runs as on a low-end device: smaller caches and tiles (it shares the app's memory with games). */
 static WCHAR *ps4_one_process_cmdline( const char *unix_name, const UNICODE_STRING *cmdline )
 {
     static const char *const browsers[] = { "chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe",
                                             "steamwebhelper.exe", "msedgewebview2.exe" };
     static const char *const markers[] = { "libcef.dll", "v8_context_snapshot.bin", "chrome_100_percent.pak" };
-    static const char switches[] = " --single-process --no-sandbox --in-process-gpu --disable-gpu --disable-breakpad --disable-gpu-shader-disk-cache";
+    static const char switches[] = " --single-process --no-sandbox --in-process-gpu --disable-gpu --disable-breakpad --disable-gpu-shader-disk-cache --enable-low-end-device-mode";
     const char *setting = getenv( "WINEPS4_CHROMIUM_ONE_PROCESS" ), *slash;
     DWORD len = cmdline->Length / sizeof(WCHAR), i;
     BOOL chromium = FALSE;
@@ -833,12 +834,14 @@ static WCHAR *ps4_one_process_cmdline( const char *unix_name, const UNICODE_STRI
 /* Programs left out (Settings > Apps, on by default; WINEPS4_PROCESS_RULES=0 runs them all): each would
  * take one of the 7 processes the PS4 runs for the app, and they do nothing useful here: Steam's
  * start-up probes, its install-script runner and its overlay window (PS5_MihawkOS left out the same
- * on the PS5). Refused as Windows refuses a program it may not run: the one asking goes on without it. */
+ * on the PS5); its error reporter (started after each of its asserts: 64 MiB of the pool the processes
+ * outside the 7 share each time) and its controller and Steam Deck hardware updater (v00.58). Refused as Windows refuses a program it may not run: the one asking goes on without it. */
 static BOOL ps4_refused_program( const char *unix_name, const UNICODE_STRING *cmdline )
 {
     static const char *const refused[] = { "steamsysinfo.exe", "gldriverquery.exe", "gldriverquery64.exe",
                                            "vulkandriverquery.exe", "vulkandriverquery64.exe", "gameoverlayui.exe",
-                                           "gameoverlayui64.exe" };
+                                           "gameoverlayui64.exe", "steamerrorreporter.exe", "steamerrorreporter64.exe",
+                                           "hardwareupdater.exe" };
     const char *setting = getenv( "WINEPS4_PROCESS_RULES" ), *slash;
     unsigned int i;
 
