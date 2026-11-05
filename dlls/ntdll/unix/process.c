@@ -798,13 +798,15 @@ static BOOL ps4_has_switch( const WCHAR *line, DWORD len, const char *name )
 /* A Chromium browser (Chrome, Edge, Steam's web view, CEF and Electron programs) starts processes
  * for its pages, its GPU, its network, ...: more than the 7 the PS4 runs for an app, Windows' own 4
  * among them. Its first process gets the switches that keep all of it in one (Settings > Apps, on
- * by default): the command line with them (malloc'd), or NULL. */
+ * by default): the command line with them (malloc'd), or NULL. Its GPU shader caches stay off the
+ * disk: half a dozen caches of five files each, open all the time, out of the ~250 files the PS4 lets
+ * the whole app have (v00.56: the budget ran out and the web helper died), with no GPU to fill them. */
 static WCHAR *ps4_one_process_cmdline( const char *unix_name, const UNICODE_STRING *cmdline )
 {
     static const char *const browsers[] = { "chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe",
                                             "steamwebhelper.exe", "msedgewebview2.exe" };
     static const char *const markers[] = { "libcef.dll", "v8_context_snapshot.bin", "chrome_100_percent.pak" };
-    static const char switches[] = " --single-process --no-sandbox --in-process-gpu --disable-gpu --disable-breakpad";
+    static const char switches[] = " --single-process --no-sandbox --in-process-gpu --disable-gpu --disable-breakpad --disable-gpu-shader-disk-cache";
     const char *setting = getenv( "WINEPS4_CHROMIUM_ONE_PROCESS" ), *slash;
     DWORD len = cmdline->Length / sizeof(WCHAR), i;
     BOOL chromium = FALSE;

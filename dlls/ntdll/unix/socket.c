@@ -1576,6 +1576,48 @@ static NTSTATUS do_getsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int level,
 }
 
 
+#ifdef __PS4__
+/* WinePS4: FreeBSD takes no IPPROTO_IP option on an IPv6 socket (EINVAL), Windows takes them on a dual-stack
+ * one: Steam's IP_TOS asserted "Unable to set default socket options, error 10022" for each such socket
+ * (v00.55, v00.56). TOS is the IPv6 traffic class there, TTL its hop limit; the others only touch IPv4
+ * multicast and options, which such a socket doesn't use here: taken as done. -1 (errno kept) when the
+ * socket isn't an IPv6 one. */
+static int ps4_ipv4_option_on_ipv6( int fd, int option, const void *optval, socklen_t optlen )
+{
+    unsigned char addr[128];  /* the kernel's sockaddr: BSD's, its family in the second byte */
+    socklen_t len = sizeof(addr);
+    const int error = errno;
+
+    if (getsockname( fd, (struct sockaddr *)addr, &len ) || len < 2 || addr[1] != AF_INET6)
+    {
+        errno = error;
+        return -1;
+    }
+    if (option == IP_TOS) return setsockopt( fd, IPPROTO_IPV6, IPV6_TCLASS, optval, optlen );
+    if (option == IP_TTL) return setsockopt( fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, optval, optlen );
+    return 0;
+}
+
+/* WinePS4: the socket options the PS4's kernel refused, each once (WINEPS4_SOCKET_LOG=0: none; Settings >
+ * Diagnostics > Socket option log) */
+static void ps4_log_refused_option( int level, int option, socklen_t optlen, int error )
+{
+    static unsigned long long logged[32];
+    static unsigned int count;
+    const char *setting = getenv( "WINEPS4_SOCKET_LOG" );
+    const unsigned long long key = (unsigned long long)(unsigned int)level << 32 | (unsigned long long)(unsigned int)option << 8 |
+                                   (unsigned int)(error & 0xff);
+    unsigned int i;
+
+    if (setting && !strcmp( setting, "0" )) return;
+    for (i = 0; i < count; i++) if (logged[i] == key) return;
+    if (count == ARRAY_SIZE(logged)) return;
+    logged[count++] = key;
+    MESSAGE( "wineps4: the kernel refused socket option %d of level %d (%u bytes): %s\n", option, level,
+             (unsigned int)optlen, strerror( error ) );
+}
+#endif
+
 static NTSTATUS do_setsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int level,
                                int option, const void *optval, socklen_t optlen )
 {
@@ -1587,6 +1629,16 @@ static NTSTATUS do_setsockopt( HANDLE handle, IO_STATUS_BLOCK *io, int level,
         return status;
 
     ret = setsockopt( fd, level, option, optval, optlen );
+#ifdef __PS4__
+    if (ret && errno == EINVAL && level == IPPROTO_IP) ret = ps4_ipv4_option_on_ipv6( fd, option, optval, optlen );
+    if (ret)
+    {
+        const int error = errno;
+
+        ps4_log_refused_option( level, option, optlen, error );
+        errno = error;
+    }
+#endif
     if (needs_close) close( fd );
     if (ret) return sock_errno_to_status( errno );
     if (io) io->Status = STATUS_SUCCESS;

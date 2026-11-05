@@ -326,6 +326,7 @@ int grow_file( int unix_fd, file_pos_t new_size )
 
 #ifdef __PS4_WINE__
 extern void ps4_park_all( void );  /* fd.c: the files wineserver holds closed for the app's budget */
+extern int ps4_anon_shm( unsigned long long size );  /* port/ps4_wine_port.c: not a file of that budget */
 #endif
 
 /* simplified version of mkstemps() */
@@ -377,6 +378,9 @@ static int create_temp_file( file_pos_t size )
     char tmpfn[16];
     int fd;
 
+#ifdef __PS4_WINE__
+    if ((fd = ps4_anon_shm( size )) != -1) return fd;
+#endif
     if (temp_dir_fd == -1)
     {
         temp_dir_fd = server_dir_fd;
