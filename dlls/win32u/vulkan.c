@@ -1145,8 +1145,16 @@ static VkResult win32u_vkMapMemory2KHR( VkDevice client_device, const VkMemoryMa
         info.size = VK_WHOLE_SIZE;
         info.flags |= VK_MEMORY_MAP_PLACED_BIT_EXT;
 
+#ifdef __PS4_WINE__
+        /* PS4: reserved only. Committed pages are backed with direct memory (and zeroed) at once
+         * (port/ps4_wine_vm.c), which the driver's mapping then covers: the buffer's whole size
+         * wasted, 256 MiB for one of DXVK's chunks. */
+        if (NtAllocateVirtualMemory( GetCurrentProcess(), &placed_info.pPlacedAddress, zero_bits,
+                                     &alloc_size, MEM_RESERVE, PAGE_READWRITE ))
+#else
         if (NtAllocateVirtualMemory( GetCurrentProcess(), &placed_info.pPlacedAddress, zero_bits,
                                      &alloc_size, MEM_COMMIT, PAGE_READWRITE ))
+#endif
         {
             ERR( "NtAllocateVirtualMemory failed\n" );
             return VK_ERROR_OUT_OF_HOST_MEMORY;
