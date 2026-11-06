@@ -747,6 +747,144 @@ static BOOL check_resource_write( void *addr )
 
 
 /*******************************************************************
+ *         WinePS4: the crash trace
+ *
+ * A crash's trace in wine.log (the module and offset where it happened, the registers, the calls that
+ * led there), and the program ends at once, instead of Wine's debugger: winedbg.exe and its console's
+ * conhost.exe took two of the PS4's 7 processes and about 125 MiB of the memory programs share while
+ * the crashed program waited for them, and their trace went to a console window (v00.67: Steam's web
+ * helper). Settings > Diagnostics > Crash trace (WINEPS4_CRASH_TRACE=0: the debugger as before).
+ */
+static BOOL ps4_crash_trace_on(void)
+{
+    WCHAR value[4];
+
+    return !(GetEnvironmentVariableW( L"WINEPS4_CRASH_TRACE", value, ARRAY_SIZE(value) ) == 1 && value[0] == '0');
+}
+
+/* "module+0xoffset" for an address in a module's image (its file's name, else the name its exports
+ * give, else its base), else the address alone */
+static void ps4_crash_where( ULONG_PTR addr, char *buffer, int size )
+{
+    union
+    {
+        MEMORY_SECTION_NAME section;
+        char data[sizeof(MEMORY_SECTION_NAME) + MAX_PATH * sizeof(WCHAR)];
+    } file;
+    MEMORY_BASIC_INFORMATION info;
+    char name[64];
+    SIZE_T len;
+    int i, n = 0;
+
+    if (!VirtualQuery( (void *)addr, &info, sizeof(info) ) || info.Type != MEM_IMAGE || !info.AllocationBase)
+    {
+        snprintf( buffer, size, "%p", (void *)addr );
+        return;
+    }
+    if (!NtQueryVirtualMemory( GetCurrentProcess(), info.AllocationBase, MemoryMappedFilenameInformation,
+                               &file, sizeof(file), &len ))
+    {
+        const WCHAR *path = file.section.SectionFileName.Buffer;
+        int chars = file.section.SectionFileName.Length / sizeof(WCHAR), start = 0;
+
+        for (i = 0; i < chars; i++) if (path[i] == '\\' || path[i] == '/') start = i + 1;
+        for (i = start; i < chars && n < (int)sizeof(name) - 1; i++) name[n++] = path[i] < 0x80 ? path[i] : '?';
+    }
+    else
+    {
+        __TRY
+        {
+            ULONG dir_size;
+            const IMAGE_EXPORT_DIRECTORY *exports = RtlImageDirectoryEntryToData( info.AllocationBase, TRUE,
+                                                                                  IMAGE_DIRECTORY_ENTRY_EXPORT, &dir_size );
+            const char *exported = exports && exports->Name ? (const char *)info.AllocationBase + exports->Name : NULL;
+
+            while (exported && exported[n] && n < (int)sizeof(name) - 1) { name[n] = exported[n]; n++; }
+        }
+        __EXCEPT_PAGE_FAULT
+        {
+            n = 0;
+        }
+        __ENDTRY
+    }
+    name[n] = 0;
+    if (n) snprintf( buffer, size, "%s+0x%Ix", name, addr - (ULONG_PTR)info.AllocationBase );
+    else snprintf( buffer, size, "%p+0x%Ix", info.AllocationBase, addr - (ULONG_PTR)info.AllocationBase );
+}
+
+/* the calls that led to the crash: the unwind data of each function (x64), the frame pointers (x86) */
+static void ps4_crash_calls( CONTEXT *context )
+{
+    char where[128];
+    int i;
+
+#ifdef __x86_64__
+    for (i = 1; i <= 24; i++)
+    {
+        DWORD64 pc = context->Rip, sp = context->Rsp, base, frame;
+        RUNTIME_FUNCTION *func;
+        void *data;
+
+        if ((func = RtlLookupFunctionEntry( pc, &base, NULL )))
+            RtlVirtualUnwind( UNW_FLAG_NHANDLER, base, pc, func, context, &data, &frame, NULL );
+        else
+        {
+            context->Rip = *(DWORD64 *)context->Rsp;  /* (a leaf: its caller's address on the stack) */
+            context->Rsp += 8;
+        }
+        if (!context->Rip || context->Rsp <= sp) break;
+        ps4_crash_where( context->Rip, where, sizeof(where) );
+        MESSAGE( "wine:   #%d %s\n", i, where );
+    }
+#elif defined(__i386__)
+    DWORD *frame = (DWORD *)context->Ebp;
+
+    for (i = 1; i <= 24 && frame; i++)
+    {
+        DWORD *next = (DWORD *)frame[0];
+
+        ps4_crash_where( frame[1], where, sizeof(where) );
+        MESSAGE( "wine:   #%d %s\n", i, where );
+        if (next <= frame) break;
+        frame = next;
+    }
+#endif
+}
+
+static void ps4_crash_report( EXCEPTION_POINTERS *epointers )
+{
+    CONTEXT context = *epointers->ContextRecord;
+    char buffer[256], where[128];
+
+    format_exception_msg( epointers, buffer, sizeof(buffer) );
+    ps4_crash_where( (ULONG_PTR)epointers->ExceptionRecord->ExceptionAddress, where, sizeof(where) );
+    MESSAGE( "wine: %s (thread %04lx), in %s: the program ends (Settings > Diagnostics > Crash trace)\n",
+             buffer, GetCurrentThreadId(), where );
+#ifdef __x86_64__
+    MESSAGE( "wine:   rip %016I64x rsp %016I64x rbp %016I64x rax %016I64x rbx %016I64x rcx %016I64x\n",
+             context.Rip, context.Rsp, context.Rbp, context.Rax, context.Rbx, context.Rcx );
+    MESSAGE( "wine:   rdx %016I64x rsi %016I64x rdi %016I64x r8 %016I64x r9 %016I64x r10 %016I64x\n",
+             context.Rdx, context.Rsi, context.Rdi, context.R8, context.R9, context.R10 );
+    MESSAGE( "wine:   r11 %016I64x r12 %016I64x r13 %016I64x r14 %016I64x r15 %016I64x\n",
+             context.R11, context.R12, context.R13, context.R14, context.R15 );
+#elif defined(__i386__)
+    MESSAGE( "wine:   eip %08lx esp %08lx ebp %08lx eax %08lx ebx %08lx ecx %08lx edx %08lx esi %08lx edi %08lx\n",
+             context.Eip, context.Esp, context.Ebp, context.Eax, context.Ebx, context.Ecx, context.Edx,
+             context.Esi, context.Edi );
+#endif
+    __TRY
+    {
+        ps4_crash_calls( &context );
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+        MESSAGE( "wine:   (the rest of the stack is unreadable)\n" );
+    }
+    __ENDTRY
+}
+
+
+/*******************************************************************
  *         UnhandledExceptionFilter   (kernelbase.@)
  */
 LONG WINAPI UnhandledExceptionFilter( EXCEPTION_POINTERS *epointers )
@@ -780,6 +918,11 @@ LONG WINAPI UnhandledExceptionFilter( EXCEPTION_POINTERS *epointers )
             if (ret != EXCEPTION_CONTINUE_SEARCH) return ret;
         }
 
+        if (ps4_crash_trace_on())
+        {
+            ps4_crash_report( epointers );
+            return nested ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER;
+        }
         if ((GetErrorMode() & SEM_NOGPFAULTERRORBOX) ||
             !start_debugger_atomic( epointers ) || !NtCurrentTeb()->Peb->BeingDebugged)
             return nested ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER;
