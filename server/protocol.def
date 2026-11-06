@@ -1823,6 +1823,8 @@ enum server_fd_type
     obj_handle_t shared_file;   /* shared mapping file handle */
     data_size_t  name_len;      /* length of file name  */
     data_size_t  total;         /* total required buffer size in bytes */
+    file_pos_t   direct_offset; /* PS4: where its memory is in the desktop's direct memory */
+    mem_size_t   direct_size;   /* PS4: the size of that memory (0: its memory is its file) */
     VARARG(image,pe_image_info);/* image info for SEC_IMAGE mappings */
     VARARG(name,unicode_str,name_len);  /* filename for SEC_IMAGE mappings */
     VARARG(exp_name,string);    /* exported name for SEC_IMAGE mappings */

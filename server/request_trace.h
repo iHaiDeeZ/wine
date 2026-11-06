@@ -885,6 +885,8 @@ static void dump_get_mapping_info_reply( const struct get_mapping_info_reply *re
     fprintf( stderr, ", shared_file=%04x", req->shared_file );
     fprintf( stderr, ", name_len=%u", req->name_len );
     fprintf( stderr, ", total=%u", req->total );
+    dump_uint64( ", direct_offset=", &req->direct_offset );
+    dump_uint64( ", direct_size=", &req->direct_size );
     dump_varargs_pe_image_info( ", image=", cur_size );
     dump_varargs_unicode_str( ", name=", min( cur_size, req->name_len ));
     dump_varargs_string( ", exp_name=", cur_size );

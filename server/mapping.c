@@ -331,6 +331,9 @@ int grow_file( int unix_fd, file_pos_t new_size )
 #ifdef __PS4_WINE__
 extern void ps4_park_all( void );  /* fd.c: the files wineserver holds closed for the app's budget */
 extern int ps4_anon_shm( unsigned long long size );  /* port/ps4_wine_port.c: not a file of that budget */
+extern int ps4_section_alloc( unsigned long long size, int pid, unsigned long long *offset,
+                              unsigned long long *alloc_size );  /* port/ps4_wine_vm.c */
+extern void ps4_section_release( unsigned long long offset, unsigned long long size );
 #endif
 
 /* simplified version of mkstemps() */
@@ -1087,6 +1090,9 @@ static struct mapping *create_mapping( struct object *root, const struct unicode
     struct fd *fd;
     int unix_fd;
     struct stat st;
+#ifdef __PS4_WINE__
+    unsigned long long direct_offset, direct_size;
+#endif
 
     if (!(mapping = create_named_object( root, &mapping_ops, name, attr, sd )))
         return NULL;
@@ -1163,6 +1169,27 @@ static struct mapping *create_mapping( struct object *root, const struct unicode
         }
         if ((flags & SEC_RESERVE) && !(mapping->committed = create_ranges())) goto error;
         mapping->size = round_size( mapping->size, page_mask );
+#ifdef __PS4_WINE__
+        /* PS4: an unnamed section of a program among the 7 in the desktop's direct memory, out of the
+         * flexible memory the app's processes share (port/ps4_wine_vm.c); its fd a shared memory object
+         * of no size, which gives that memory back as it ends (fd.c) */
+        if (!(flags & SEC_RESERVE) && (!name || !name->len) && current &&
+            !ps4_section_alloc( mapping->size, current->process->unix_pid, &direct_offset, &direct_size ))
+        {
+            if ((unix_fd = ps4_anon_shm( 0 )) != -1)
+            {
+                if (!(mapping->fd = create_anonymous_fd( &mapping_fd_ops, unix_fd, &mapping->obj,
+                                                         FILE_SYNCHRONOUS_IO_NONALERT )))
+                {
+                    ps4_section_release( direct_offset, direct_size );
+                    goto error;
+                }
+                set_fd_direct_memory( mapping->fd, direct_offset, direct_size );
+                return mapping;
+            }
+            ps4_section_release( direct_offset, direct_size );
+        }
+#endif
         if ((unix_fd = create_temp_file( mapping->size )) == -1) goto error;
         if (!(mapping->fd = create_anonymous_fd( &mapping_fd_ops, unix_fd, &mapping->obj,
                                                  FILE_SYNCHRONOUS_IO_NONALERT ))) goto error;
@@ -1592,6 +1619,10 @@ DECL_HANDLER(get_mapping_info)
 
     reply->size    = mapping->size;
     reply->flags   = mapping->flags;
+#ifdef __PS4_WINE__
+    if (mapping->fd && !(mapping->flags & SEC_IMAGE))
+        reply->direct_size = get_fd_direct_memory( mapping->fd, &reply->direct_offset );
+#endif
 
     if (mapping->flags & SEC_IMAGE)
     {

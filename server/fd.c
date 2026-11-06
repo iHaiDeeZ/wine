@@ -172,6 +172,8 @@ struct fd
     struct thread       *pin_thread;  /* lent to this thread (get_handle_fd) until its next request */
     unsigned int         pin_requests;/* (that thread's requests when it was lent) */
     struct list          park_entry;  /* entry in park_lru */
+    file_pos_t           direct_offset; /* where an anonymous section's memory is in the desktop's direct memory */
+    mem_size_t           direct_size;   /* its size (0: the section's memory is its file) */
 #endif
 };
 
@@ -182,6 +184,7 @@ static void fd_destroy( struct object *obj );
 static void park_untrack( struct fd *fd );  /* (the PS4's file budget, below) */
 static void park_touch( struct fd *fd );
 static int unpark_fd( struct fd *fd );
+static void release_direct_memory( struct fd *fd );  /* (sections in direct memory, below) */
 #endif
 
 static const struct object_ops fd_ops =
@@ -1636,6 +1639,7 @@ static void fd_destroy( struct object *obj )
 #ifdef __PS4_WINE__
     park_untrack( fd );
     if (fd->pin_thread) release_object( fd->pin_thread );
+    release_direct_memory( fd );
 #endif
     remove_fd_locks( fd );
     list_remove( &fd->inode_entry );
@@ -1774,6 +1778,8 @@ static void park_init( struct fd *fd )
     fd->last_used = 0;
     fd->pin_thread = NULL;
     fd->pin_requests = 0;
+    fd->direct_offset = 0;
+    fd->direct_size = 0;
     list_init( &fd->park_entry );
 }
 
@@ -1919,6 +1925,54 @@ static int unpark_fd( struct fd *fd )
     reopen_count++;
     park_track( fd, fd->unix_flags );
     return 1;
+}
+
+/* --- Sections in the desktop's direct memory ------------------------------------------------------
+ * An anonymous section's memory may be the desktop's direct memory (mapping.c, port/ps4_wine_vm.c):
+ * its fd holds it, and it goes back to the app 2 s after the fd ends (the section's last handle and
+ * view gone), when the program that unmapped the last view has its munmap done too (unmap_view comes
+ * first). */
+extern void ps4_section_release( unsigned long long offset, unsigned long long size );  /* port/ps4_wine_vm.c */
+
+struct direct_memory
+{
+    file_pos_t offset;
+    mem_size_t size;
+};
+
+void set_fd_direct_memory( struct fd *fd, file_pos_t offset, mem_size_t size )
+{
+    fd->direct_offset = offset;
+    fd->direct_size = size;
+}
+
+mem_size_t get_fd_direct_memory( struct fd *fd, file_pos_t *offset )
+{
+    *offset = fd->direct_offset;
+    return fd->direct_size;
+}
+
+static void direct_memory_timeout( void *private )
+{
+    struct direct_memory *memory = private;
+
+    ps4_section_release( memory->offset, memory->size );
+    free( memory );
+}
+
+static void release_direct_memory( struct fd *fd )
+{
+    struct direct_memory *memory;
+
+    if (!fd->direct_size) return;
+    if ((memory = malloc( sizeof(*memory) )))
+    {
+        memory->offset = fd->direct_offset;
+        memory->size = fd->direct_size;
+        add_timeout_user( -2 * TICKS_PER_SEC, direct_memory_timeout, memory );
+    }
+    else ps4_section_release( fd->direct_offset, fd->direct_size );
+    fd->direct_size = 0;
 }
 #endif
 

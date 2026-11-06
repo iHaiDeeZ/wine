@@ -2212,6 +2212,8 @@ struct get_mapping_info_reply
     obj_handle_t shared_file;
     data_size_t  name_len;
     data_size_t  total;
+    file_pos_t   direct_offset;
+    mem_size_t   direct_size;
     /* VARARG(image,pe_image_info); */
     /* VARARG(name,unicode_str,name_len); */
     /* VARARG(exp_name,string); */
@@ -7093,6 +7095,6 @@ union generic_reply
     struct d3dkmt_mutex_release_reply d3dkmt_mutex_release_reply;
 };
 
-#define SERVER_PROTOCOL_VERSION 930
+#define SERVER_PROTOCOL_VERSION 931
 
 #endif /* __WINE_WINE_SERVER_PROTOCOL_H */

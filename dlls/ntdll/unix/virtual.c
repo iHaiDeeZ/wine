@@ -2411,6 +2411,26 @@ static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start
 
 
 #ifdef __PS4_WINE__
+/* PS4: a view of an anonymous section whose memory the desktop keeps in its direct memory (port/
+ * ps4_wine_vm.c): mapped from there; a copy-on-write view gets a copy of it */
+static NTSTATUS ps4_map_direct_into_view( struct file_view *view, size_t size, off_t offset, unsigned int vprot,
+                                          file_pos_t direct_offset, mem_size_t direct_size )
+{
+    int ret;
+
+    if (offset + size > direct_size) return STATUS_INVALID_VIEW_SIZE;
+    if (((UINT_PTR)view->base | offset) & host_page_mask) return STATUS_MAPPED_ALIGNMENT;  /* (mapped in host pages) */
+    if (!(vprot & VPROT_WRITE) && (vprot & VPROT_WRITECOPY))
+        ret = ps4_vm_copy_section( view->base, size, direct_offset + offset );
+    else
+        ret = ps4_vm_map_section( view->base, size, (vprot & VPROT_WRITE) ? PROT_READ | PROT_WRITE : PROT_READ,
+                                  direct_offset + offset );
+    if (!ret) return STATUS_SUCCESS;
+    ERR( "section view %p-%p not mapped from direct memory %s: %s\n", view->base, (char *)view->base + size,
+         wine_dbgstr_longlong( direct_offset + offset ), strerror( errno ) );
+    return errno == EACCES ? STATUS_ACCESS_DENIED : STATUS_NO_MEMORY;
+}
+
 /* PS4: host pages are 16 KiB. A shared section that does not fill host pages of its own cannot be
  * mapped shared, so it gets a private copy like .data: its data is not shared between processes
  * (a 'one instance' counter in it reads 0 in every process). Skips its room in the shared file. */
@@ -3288,7 +3308,7 @@ done:
 static unsigned int get_mapping_info( HANDLE handle, ACCESS_MASK access, unsigned int *sec_flags,
                                       mem_size_t *full_size, HANDLE *shared_file,
                                       struct pe_image_info **info, UNICODE_STRING *nt_name,
-                                      ANSI_STRING *exp_name )
+                                      ANSI_STRING *exp_name, file_pos_t *direct_offset, mem_size_t *direct_size )
 {
     struct pe_image_info *image_info;
     SIZE_T namelen, total, size = 1024;
@@ -3309,6 +3329,8 @@ static unsigned int get_mapping_info( HANDLE handle, ACCESS_MASK access, unsigne
             namelen      = reply->name_len;
             total        = reply->total;
             *shared_file = wine_server_ptr_handle( reply->shared_file );
+            if (direct_offset) *direct_offset = reply->direct_offset;
+            if (direct_size) *direct_size = reply->direct_size;
         }
         SERVER_END_REQ;
         if (!status && total <= size) break;
@@ -3504,6 +3526,8 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
     HANDLE shared_file;
     LARGE_INTEGER offset;
     sigset_t sigset;
+    file_pos_t direct_offset;
+    mem_size_t direct_size;
 
     switch(protect)
     {
@@ -3528,7 +3552,7 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
     }
 
     res = get_mapping_info( handle, access, &sec_flags, &full_size, &shared_file,
-                            &image_info, &nt_name, &exp_name );
+                            &image_info, &nt_name, &exp_name, &direct_offset, &direct_size );
     if (res) return res;
 
     offset.QuadPart = offset_ptr ? offset_ptr->QuadPart : 0;
@@ -3578,6 +3602,10 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
     vprot |= sec_flags;
     if (!(sec_flags & SEC_RESERVE)) vprot |= VPROT_COMMITTED;
 
+#ifdef __PS4_WINE__
+    needs_close = 0;
+    if (!direct_size)  /* (a section in the desktop's direct memory has no file to map) */
+#endif
     if ((res = server_get_unix_fd( handle, 0, &unix_handle, &needs_close, NULL, NULL ))) return res;
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
@@ -3586,6 +3614,10 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
     if (res) goto done;
 
     TRACE( "handle=%p size=%lx offset=%s\n", handle, size, wine_dbgstr_longlong(offset.QuadPart) );
+#ifdef __PS4_WINE__
+    if (direct_size) res = ps4_map_direct_into_view( view, size, offset.QuadPart, vprot, direct_offset, direct_size );
+    else
+#endif
     res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close );
     if (res == STATUS_SUCCESS)
     {
@@ -3803,7 +3835,7 @@ NTSTATUS virtual_map_builtin_module( HANDLE mapping, void **module, SIZE_T *size
     ANSI_STRING exp_name;
 
     if ((status = get_mapping_info( mapping, SECTION_MAP_READ, &sec_flags, &full_size, &shared_file,
-                                    &image_info, &nt_name, &exp_name )))
+                                    &image_info, &nt_name, &exp_name, NULL, NULL )))
         return status;
 
     if (!image_info) return STATUS_INVALID_PARAMETER;
@@ -3850,7 +3882,7 @@ NTSTATUS virtual_map_module( HANDLE mapping, void **module, SIZE_T *size, SECTIO
     ANSI_STRING exp_name;
 
     if ((status = get_mapping_info( mapping, SECTION_MAP_READ, &sec_flags, &full_size, &shared_file,
-                                    &image_info, &nt_name, &exp_name )))
+                                    &image_info, &nt_name, &exp_name, NULL, NULL )))
         return status;
 
     if (!image_info) return STATUS_INVALID_PARAMETER;
