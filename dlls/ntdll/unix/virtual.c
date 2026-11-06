@@ -5074,7 +5074,20 @@ void virtual_set_large_address_space(void)
                 free_reserved_memory( 0, (char *)0x7ffe0000 );
 #endif
         }
+#ifdef __PS4_WINE__
+        /* WinePS4: every 32-bit program large address aware, as Proton has them by default (its
+         * PROTON_FORCE_LARGE_ADDRESS_AWARE): old games ran out of their 2 GiB while 4 were there.
+         * WINEPS4_LARGE_ADDRESS_AWARE=0 gives a program the 2 GiB its header asks for. */
+        else
+        {
+            const char *laa = getenv( "WINEPS4_LARGE_ADDRESS_AWARE" );
+            const BOOL large = (main_image_info.ImageCharacteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE) ||
+                               !laa || strcmp( laa, "0" );
+            user_space_wow_limit = (large ? limit_4g : limit_2g) - 1;
+        }
+#else
         else user_space_wow_limit = ((main_image_info.ImageCharacteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE) ? limit_4g : limit_2g) - 1;
+#endif
     }
     else
     {

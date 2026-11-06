@@ -985,6 +985,14 @@ static int get_next_timeout( struct timespec *ts )
     return ret;
 }
 
+#ifdef __PS4_WINE__
+/* Where wineserver's thread is, for the app's freeze report (port/ps4_main.c): it may stand where no
+ * signal reaches it (v00.63's thread dump got no further than the thread before it), and then only
+ * these say where. 0 waiting for its programs, 1 a request (ps4_server_req, made by the process
+ * ps4_server_req_pid), 2 a file's event, 3 its timers. */
+volatile int ps4_server_where, ps4_server_req = -1, ps4_server_req_pid;
+#endif
+
 /* server main poll() loop */
 void main_loop(void)
 {
@@ -998,11 +1006,20 @@ void main_loop(void)
 
     while (active_users)
     {
+#ifdef __PS4_WINE__
+        ps4_server_where = 3;
+#endif
         timeout = get_next_timeout( NULL );
 
         if (!active_users) break;  /* last user removed by a timeout */
 
+#ifdef __PS4_WINE__
+        ps4_server_where = 0;
+#endif
         ret = poll( pollfd, nb_users, timeout );
+#ifdef __PS4_WINE__
+        ps4_server_where = 2;
+#endif
         set_current_time();
 
         if (ret > 0)

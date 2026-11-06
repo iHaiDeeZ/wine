@@ -291,6 +291,7 @@ static void send_reply( union generic_reply *reply )
 /* call a request handler */
 #ifdef __PS4_WINE__
 extern unsigned int ps4_request_seq;
+extern volatile int ps4_server_where, ps4_server_req, ps4_server_req_pid;  /* (fd.c) */
 #endif
 
 static void call_req_handler( struct thread *thread )
@@ -301,6 +302,9 @@ static void call_req_handler( struct thread *thread )
 #ifdef __PS4_WINE__
     ps4_request_seq++;
     thread->ps4_requests++;
+    ps4_server_req = req;
+    ps4_server_req_pid = thread->process ? thread->process->unix_pid : 0;
+    ps4_server_where = 1;
 #endif
     current = thread;
     current->reply_size = 0;
@@ -330,6 +334,9 @@ static void call_req_handler( struct thread *thread )
         }
     }
     current = NULL;
+#ifdef __PS4_WINE__
+    ps4_server_where = 2;  /* (back in the request pipe's event) */
+#endif
 }
 
 /* read a request from a thread */

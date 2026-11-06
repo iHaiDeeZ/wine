@@ -1594,3 +1594,11 @@ void trace_reply( enum request req, const union generic_reply *reply )
     else fprintf( stderr, "%04x: %d() = %s\n",
                   current->id, req, get_status_name(current->error) );
 }
+
+#ifdef __PS4_WINE__
+/* a request's name, for the app's freeze report (port/ps4_main.c) */
+const char *ps4_request_name( int req )
+{
+    return req >= 0 && req < REQ_NB_REQUESTS ? req_names[req] : "?";
+}
+#endif
