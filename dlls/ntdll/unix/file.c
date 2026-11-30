@@ -4582,6 +4582,25 @@ NTSTATUS open_unix_file( HANDLE *handle, const char *unix_name, ACCESS_MASK acce
 }
 
 
+#ifdef __PS4_WINE__
+/* WinePS4: the program opened a game controller (port/ps4_wine_port.c: told to the desktop, which
+ * then gives it the PS4's controllers while its window is in front) */
+extern volatile int ps4_controller_opened;
+
+static void ps4_note_controller( const UNICODE_STRING *name )
+{
+    static const WCHAR hid[] = {'\\','?','?','\\','H','I','D','#'};
+    static const WCHAR xinput[] = {'\\','?','?','\\','W','I','N','E','X','I','N','P','U','T','#'};
+    const WCHAR *str = name->Buffer;
+    UINT len = name->Length / sizeof(WCHAR), i;
+    BOOL is_hid = len > ARRAY_SIZE(hid), is_xinput = len > ARRAY_SIZE(xinput);
+
+    for (i = 0; is_hid && i < ARRAY_SIZE(hid); i++) is_hid = towupper( str[i] ) == hid[i];
+    for (i = 0; is_xinput && i < ARRAY_SIZE(xinput); i++) is_xinput = towupper( str[i] ) == xinput[i];
+    if (is_hid || is_xinput) ps4_controller_opened = 1;
+}
+#endif
+
 /******************************************************************************
  *              NtCreateFile   (NTDLL.@)
  */
@@ -4605,6 +4624,9 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
 
     *handle = 0;
     if (!attr || !attr->ObjectName) return STATUS_INVALID_PARAMETER;
+#ifdef __PS4_WINE__
+    if (!ps4_controller_opened && attr->ObjectName->Buffer) ps4_note_controller( attr->ObjectName );
+#endif
 
     if (alloc_size) FIXME( "alloc_size not supported\n" );
 
