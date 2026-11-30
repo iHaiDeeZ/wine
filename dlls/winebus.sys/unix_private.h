@@ -226,6 +226,10 @@ extern NTSTATUS sdl_bus_init(void *);
 extern NTSTATUS sdl_bus_wait(void *);
 extern NTSTATUS sdl_bus_stop(void *);
 
+extern NTSTATUS ps4_bus_init(void *);
+extern NTSTATUS ps4_bus_wait(void *);
+extern NTSTATUS ps4_bus_stop(void *);
+
 extern NTSTATUS udev_bus_init(void *);
 extern NTSTATUS udev_bus_wait(void *);
 extern NTSTATUS udev_bus_stop(void *);

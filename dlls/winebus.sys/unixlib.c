@@ -302,9 +302,16 @@ static NTSTATUS unix_device_set_feature_report(void *args)
 
 const unixlib_entry_t __wine_unix_call_funcs[] =
 {
+#ifdef __PS4_WINE__
+    /* WinePS4: the PS4's controllers (bus_ps4.c) where SDL's would be, started the same way */
+    ps4_bus_init,
+    ps4_bus_wait,
+    ps4_bus_stop,
+#else
     sdl_bus_init,
     sdl_bus_wait,
     sdl_bus_stop,
+#endif
     udev_bus_init,
     udev_bus_wait,
     udev_bus_stop,
