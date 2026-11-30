@@ -5,6 +5,7 @@ IMPORTS   = win32u
 
 SOURCES = \
 	audio.c \
+	cursor.c \
 	dllmain.c \
 	display.c \
 	ps4drv_main.c \

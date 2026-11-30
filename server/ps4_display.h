@@ -28,7 +28,18 @@ enum ps4_display_msg
     PS4_DISPLAY_TITLE,      /* UTF-8 title follows (size - header) */
     PS4_DISPLAY_DESTROY,    /* the window is gone */
     PS4_DISPLAY_RAISE,      /* the window was activated: on top */
+    PS4_DISPLAY_TEXT,       /* what takes text in the window now (flags = PS4_TEXT_*): the desktop opens
+                               the PS4's keyboard for a text field clicked */
+    PS4_DISPLAY_CURSOR,     /* the program's mouse cursor (flags = PS4_CURSOR_*), drawn by the desktop over
+                               its windows: hwnd = the cursor's handle; left, top = its hot spot; width,
+                               height = its size; IMAGE: width * height Windows ARGB pixels follow */
 };
+
+/* CURSOR: none (SetCursor(NULL), ShowCursor(FALSE): games hide it), one of Windows' own (right = its
+ * OCR_* number: the desktop draws its own of that shape), or a picture of the program's */
+#define PS4_CURSOR_HIDDEN 0x001
+#define PS4_CURSOR_SYSTEM 0x002
+#define PS4_CURSOR_IMAGE  0x004
 
 #define PS4_WINDOW_VISIBLE      0x001
 #define PS4_WINDOW_TOPMOST      0x002
@@ -39,6 +50,19 @@ enum ps4_display_msg
 #define PS4_WINDOW_MINIMIZED    0x040
 #define PS4_WINDOW_CAN_MINIMIZE 0x080
 #define PS4_WINDOW_CAN_MAXIMIZE 0x100
+
+/* PIXELS: the pixels are R8G8B8A8 (a Vulkan frame), not Windows' B8G8R8X8 */
+#define PS4_PIXELS_RGBA         0x001
+
+/* TEXT: a caret shown or moved in the window (Windows' edit boxes: left..bottom is it on the screen), or
+ * the field Chromium's text services focus (msctf: none, a text field or a password field) */
+#define PS4_TEXT_NONE     0x0
+#define PS4_TEXT_FIELD    0x1
+#define PS4_TEXT_PASSWORD 0x2
+#define PS4_TEXT_CARET    0x4
+/* msctf tells the display driver through NotifyIMEStatus: this or'ed with NONE, FIELD or PASSWORD
+ * (imm32's own statuses are the IME's open state, 0 or 1) */
+#define PS4_TEXT_STATUS   0x57505300
 
 struct ps4_display_header
 {
@@ -62,7 +86,28 @@ enum ps4_input_type
     PS4_INPUT_KEY,        /* vkey + scan, flags = KEYEVENTF_* (KEYEVENTF_UNICODE: scan is the character) */
     PS4_INPUT_END_PROGRAMS, /* the desktop is ending: every program process is killed (ps4_end_programs) */
     PS4_INPUT_SYSCOMMAND, /* x = the window, data = SC_* (WM_SYSCOMMAND): its title bar's buttons, the taskbar */
+    PS4_INPUT_MOUSE_BY,   /* x, y = how far the mouse moved (a PC mouse's counts), flags = MOUSEEVENTF_* without
+                             ABSOLUTE, data = wheel: Windows moves the cursor (within ClipCursor's rect) and
+                             games reading raw input get the movement even at the screen's edge */
 };
+
+/* --- wineserver -> desktop -----------------------------------------------------------------------
+ * The cursor as Windows has it, written by the wineserver (server/queue.c) and read by the desktop:
+ * the same process (the server is a thread of the desktop's), so no messages. A game that clips the
+ * cursor to its window (ClipCursor) or puts it back in the middle each frame (SetCursorPos) moves it
+ * itself: the desktop's pointer follows. */
+struct ps4_server_cursor_state
+{
+    volatile int x, y;                   /* where the cursor is */
+    volatile int clip_left, clip_top, clip_right, clip_bottom;  /* where it may go (the screen when not clipped) */
+    volatile int clipped;                /* a program clipped it to less than the screen */
+    volatile unsigned int warps;         /* how many times a program put it somewhere (SetCursorPos) */
+    volatile unsigned int clips;         /* how many times the clipping changed */
+};
+#ifdef __cplusplus
+extern "C"
+#endif
+extern struct ps4_server_cursor_state ps4_server_cursor;
 
 /* a WM_SYSCOMMAND of WinePS4's own: the window comes to the front (restored if minimized), as Windows'
  * taskbar does it (wineps4.drv's SysCommand) */

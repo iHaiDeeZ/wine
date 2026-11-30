@@ -46,6 +46,13 @@
 #include "request.h"
 #include "user.h"
 
+#ifdef __PS4_WINE__
+#include "ps4_display.h"
+/* WinePS4: the cursor as Windows has it, for the desktop's pointer (the desktop reads it: the server
+ * is a thread of its process) */
+struct ps4_server_cursor_state ps4_server_cursor = { 0, 0, 0, 0, PS4_DISPLAY_WIDTH, PS4_DISPLAY_HEIGHT, 0, 0, 0 };
+#endif
+
 #define QS_DRIVER       0x80000000
 #define QS_HARDWARE     0x40000000
 #define QS_INTERNAL     (QS_DRIVER | QS_HARDWARE)
@@ -559,6 +566,10 @@ static int update_desktop_cursor_pos( struct desktop *desktop, user_handle_t win
         shared->cursor.last_change = time;
     }
     SHARED_WRITE_END;
+#ifdef __PS4_WINE__
+    ps4_server_cursor.x = x;
+    ps4_server_cursor.y = y;
+#endif
 
     if (!win || !is_window_visible( win ) || is_window_transparent( win ))
         win = shallow_window_from_point( desktop, x, y );
@@ -644,6 +655,15 @@ void set_clip_rectangle( struct desktop *desktop, const struct rectangle *rect, 
         shared->cursor.clip = new_rect;
     }
     SHARED_WRITE_END;
+#ifdef __PS4_WINE__
+    ps4_server_cursor.clip_left = new_rect.left;
+    ps4_server_cursor.clip_top = new_rect.top;
+    ps4_server_cursor.clip_right = new_rect.right;
+    ps4_server_cursor.clip_bottom = new_rect.bottom;
+    ps4_server_cursor.clipped = new_rect.left > top_rect.left || new_rect.top > top_rect.top ||
+                                new_rect.right < top_rect.right || new_rect.bottom < top_rect.bottom;
+    ps4_server_cursor.clips++;
+#endif
 
     old_flags = desktop->clip_flags;
     desktop->clip_flags = flags;
@@ -4051,6 +4071,9 @@ DECL_HANDLER(set_cursor)
     SHARED_WRITE_END;
 
     if (req->flags & SET_CURSOR_POS) set_cursor_pos( desktop, req->x, req->y );
+#ifdef __PS4_WINE__
+    if (req->flags & SET_CURSOR_POS) ps4_server_cursor.warps++;  /* (the desktop's pointer follows) */
+#endif
     if (req->flags & SET_CURSOR_CLIP) set_clip_rectangle( desktop, &req->clip, req->flags, 0 );
     if (req->flags & SET_CURSOR_NOCLIP) set_clip_rectangle( desktop, NULL, SET_CURSOR_NOCLIP, 0 );
 

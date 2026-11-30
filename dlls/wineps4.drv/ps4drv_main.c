@@ -154,8 +154,10 @@ static const struct user_driver_funcs ps4drv_funcs =
 {
     .pActivateWindow = PS4DRV_ActivateWindow,
     .pCreateWindowSurface = PS4DRV_CreateWindowSurface,
+    .pDestroyCursorIcon = PS4DRV_DestroyCursorIcon,
     .pDestroyWindow = PS4DRV_DestroyWindow,
     .pNotifyIMEStatus = PS4DRV_NotifyIMEStatus,
+    .pSetCursor = PS4DRV_SetCursor,
     .pSetIMECompositionRect = PS4DRV_SetIMECompositionRect,
     .pSetWindowText = PS4DRV_SetWindowText,
     .pSysCommand = PS4DRV_SysCommand,

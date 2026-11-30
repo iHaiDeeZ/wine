@@ -27,6 +27,10 @@
 /* display.c */
 extern UINT PS4DRV_UpdateDisplayDevices( const struct gdi_device_manager *manager, void *param );
 
+/* cursor.c */
+extern void PS4DRV_SetCursor( HWND hwnd, HCURSOR handle );
+extern void PS4DRV_DestroyCursorIcon( HCURSOR handle );
+
 /* window.c */
 extern BOOL PS4DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_rect,
                                         struct window_surface **surface );
