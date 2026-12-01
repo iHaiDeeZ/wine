@@ -833,9 +833,13 @@ static WCHAR *ps4_one_process_cmdline( const char *unix_name, const UNICODE_STRI
 
 /* Programs left out (Settings > Apps, on by default; WINEPS4_PROCESS_RULES=0 runs them all): each would
  * take one of the 7 processes the PS4 runs for the app, and they do nothing useful here: Steam's
- * start-up probes, its install-script runner and its overlay window (PS5_MihawkOS left out the same
- * on the PS5); its error reporter (started after each of its asserts: 64 MiB of the pool the processes
- * outside the 7 share each time) and its controller and Steam Deck hardware updater (v00.58). Refused as Windows refuses a program it may not run: the one asking goes on without it. */
+ * start-up probes and its overlay window (PS5_MihawkOS left out the same on the PS5); its error reporter
+ * (started after each of its asserts: 64 MiB of the pool the processes outside the 7 share each time) and
+ * its controller and Steam Deck hardware updater (v00.58). Refused as Windows refuses a program it may not
+ * run: the one asking goes on without it. Its install-script runner (SteamService.exe /installscript: a
+ * game's redistributables, DirectX's and the like) was left out too until v00.76: once Steam's service ran,
+ * a game's launch then stood at "Running install script" for good (Worms Ultimate Mayhem); it runs outside
+ * the 7 now, as Windows' background programs do (port/ps4_spawn_desk.c), as under Proton. */
 static BOOL ps4_refused_program( const char *unix_name, const UNICODE_STRING *cmdline )
 {
     static const char *const refused[] = { "steamsysinfo.exe", "gldriverquery.exe", "gldriverquery64.exe",
@@ -848,11 +852,7 @@ static BOOL ps4_refused_program( const char *unix_name, const UNICODE_STRING *cm
     if ((setting && !strcmp( setting, "0" )) || !unix_name || !(slash = strrchr( unix_name, '/' ))) return FALSE;
     for (i = 0; i < ARRAY_SIZE(refused); i++)
         if (!strcasecmp( slash + 1, refused[i] )) break;
-    /* (SteamService.exe /installscript: the redistributables' installers; as a service it stays) */
-    if (i == ARRAY_SIZE(refused) &&
-        (strcasecmp( slash + 1, "steamservice.exe" ) ||
-         !ps4_has_switch( cmdline->Buffer, cmdline->Length / sizeof(WCHAR), "/installscript" )))
-        return FALSE;
+    if (i == ARRAY_SIZE(refused)) return FALSE;
     MESSAGE( "wineps4: %s left out (it would take one of the PS4's 7 processes)\n", slash + 1 );
     return TRUE;
 }
