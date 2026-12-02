@@ -2108,6 +2108,11 @@ static int save_branch( struct key *key, const char *filename )
     }
 
     save_all_subkeys( key, f );
+#ifdef __PS4_WINE__
+    /* WinePS4: on the disk before the rename: the PS4 restarted by hand after a freeze kept the rename and not
+     * what was written, and system.reg had 0 bytes (every program then ended at once) */
+    if (!fflush( f )) fsync( fileno( f ));
+#endif
     ret = !fclose(f);
 
     if (tmp[0])
