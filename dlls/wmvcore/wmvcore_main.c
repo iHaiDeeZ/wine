@@ -30,18 +30,42 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(wmvcore);
 
+/* WinePS4: winegstreamer.dll is not built (no GStreamer on the PS4); a delay import of it ended a program
+ * that asked for a reader (GTA San Andreas, its videos), where Windows without the codec returns an error */
+HRESULT create_wm_sync_reader(IUnknown *outer, void **out)
+{
+    static HRESULT (WINAPI *create)(IUnknown *, void **);
+    static BOOL looked;
+
+    if (!looked)
+    {
+        HMODULE module = LoadLibraryW(L"winegstreamer.dll");
+
+        if (module)
+            create = (void *)GetProcAddress(module, "winegstreamer_create_wm_sync_reader");
+        looked = TRUE;
+    }
+    if (!create)
+    {
+        WARN("No winegstreamer.dll: no Windows Media reader.\n");
+        *out = NULL;
+        return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+    }
+    return create(outer, out);
+}
+
 HRESULT WINAPI WMCreateSyncReader(IUnknown *reserved, DWORD rights, IWMSyncReader **reader)
 {
     TRACE("reserved %p, rights %#lx, reader %p.\n", reserved, rights, reader);
 
-    return winegstreamer_create_wm_sync_reader(NULL, (void **)reader);
+    return create_wm_sync_reader(NULL, (void **)reader);
 }
 
 HRESULT WINAPI WMCreateSyncReaderPriv(IWMSyncReader **reader)
 {
     TRACE("reader %p.\n", reader);
 
-    return winegstreamer_create_wm_sync_reader(NULL, (void **)reader);
+    return create_wm_sync_reader(NULL, (void **)reader);
 }
 
 HRESULT WINAPI WMCheckURLExtension(const WCHAR *url)
