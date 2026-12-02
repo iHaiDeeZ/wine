@@ -1113,6 +1113,50 @@ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
 }
 
 
+#ifdef __PS4_WINE__
+/* WinePS4: a thread's Windows priority on the PS4. The wineserver's apply_thread_priority has nothing for
+ * the PS4, so SetThreadPriority changed nothing and DirectSound's, mmdevapi's and winmm's time critical
+ * threads ran with the game's busy ones (GTA San Andreas' sound ran dry 40 times a second). The thread's
+ * base priority (-15, -2..2, 15) moves it from the priority the process gives its threads
+ * (ps4_new_thread_priority: 700 for programs, 760 for launchers' web helpers; 256 highest .. 767 lowest)
+ * by 10 a step, 40 for time critical and idle, never above 650: the desktop (640) and wineserver (600)
+ * stay ahead of any program thread. A thread not started yet takes it in start_thread. */
+extern int scePthreadSetprio( pthread_t thread, int prio );
+extern int ps4_new_thread_priority;
+
+static void ps4_windows_priority( HANDLE handle, BOOL starting )
+{
+    struct ntdll_thread_data *data;
+    unsigned int status;
+    TEB *teb = NULL;
+    int pid = 0, base = 0, running = 0, program, prio;
+
+    SERVER_START_REQ( get_thread_info )
+    {
+        req->handle = wine_server_obj_handle( handle );
+        if (!(status = wine_server_call( req )))
+        {
+            teb = wine_server_get_ptr( reply->teb );
+            pid = reply->pid;
+            base = reply->base_priority;
+            running = reply->exit_code == STATUS_PENDING;
+        }
+    }
+    SERVER_END_REQ;
+    if (status || !teb || !running || pid != HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess )) return;
+    if (starting && !base) return;
+    data = (struct ntdll_thread_data *)&teb->GdiTebBatch;
+    if (!data->pthread_id) return;
+    program = ps4_new_thread_priority > 0 ? ps4_new_thread_priority : 700;
+    if (base >= 15) prio = program - 40;
+    else if (base <= -15) prio = program + 40;
+    else prio = program - 10 * base;
+    if (prio < 650) prio = 650;
+    if (prio > 767) prio = 767;
+    scePthreadSetprio( data->pthread_id, prio );
+}
+#endif
+
 /***********************************************************************
  *           start_thread
  *
@@ -1128,6 +1172,9 @@ static void start_thread( TEB *teb )
     thread_data->pthread_id = pthread_self();
     pthread_setspecific( teb_key, teb );
     server_init_thread( thread_data->start, &suspend );
+#ifdef __PS4_WINE__
+    ps4_windows_priority( GetCurrentThread(), TRUE );
+#endif
     signal_start_thread( thread_data->start, thread_data->param, suspend, teb );
 }
 
@@ -2459,6 +2506,9 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
             status = wine_server_call( req );
         }
         SERVER_END_REQ;
+#ifdef __PS4_WINE__
+        if (!status) ps4_windows_priority( handle, FALSE );
+#endif
         return status;
     }
 
@@ -2474,6 +2524,9 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
             status = wine_server_call( req );
         }
         SERVER_END_REQ;
+#ifdef __PS4_WINE__
+        if (!status) ps4_windows_priority( handle, FALSE );
+#endif
         return status;
     }
 
