@@ -394,12 +394,76 @@ static UINT cp_fields_resample(IDirectSoundBufferImpl *dsb, UINT count, LONG64 *
     return max_ipos;
 }
 
+/* PS4 (WinePS4 v00.95): the resampling above runs a ~66-tap filter per output sample, its taps interpolated
+ * anew for every sample, per channel, for every buffer not at the device's rate: GTA San Andreas' mixer thread
+ * took a whole PS4 core in DSOUND_MixToPrimary and still wrote late (the sound ran dry), and the game waited on
+ * its lock (2-8 frames a second). This one interpolates linearly between the two samples around each output
+ * position: the same positions and advance, ~30 times less work. WINEPS4_SOUND_FIR=1 (Settings > Diagnostics >
+ * Full-quality sound resampling) keeps Wine's filter. */
+static UINT cp_fields_resample_linear(IDirectSoundBufferImpl *dsb, UINT count, LONG64 *freqAccNum)
+{
+    UINT istride = dsb->pwfx->nBlockAlign;
+    UINT ostride = dsb->device->pwfx->nChannels * sizeof(float);
+    LONG64 freqAcc_start = *freqAccNum, num = dsb->freqAdjustNum, den = dsb->freqAdjustDen;
+    UINT max_ipos = (freqAcc_start + count * num) / den;
+    UINT committed_samples = 0, i, channel;
+    const float scale = 1.0f / (float)den;
+
+    *freqAccNum = (freqAcc_start + count * num) % den;
+
+    if (!secondarybuffer_is_audible(dsb))
+        return max_ipos;
+
+    if (dsb->use_committed) {
+        committed_samples = (dsb->writelead - dsb->committed_mixpos) / istride;
+        if (committed_samples > max_ipos + 2) committed_samples = max_ipos + 2;
+    }
+
+    for (i = 0; i < count; i++) {
+        LONG64 pos = freqAcc_start + i * num;
+        UINT ipos = pos / den;
+        float frac = (float)(pos % den) * scale;
+
+        for (channel = 0; channel < dsb->mix_channels; channel++) {
+            float s0, s1;
+            if (ipos < committed_samples)
+                s0 = get_current_sample(dsb, dsb->committedbuff, dsb->writelead,
+                                        dsb->committed_mixpos + ipos * istride, channel);
+            else
+                s0 = get_current_sample(dsb, dsb->buffer->memory, dsb->buflen,
+                                        dsb->sec_mixpos + ipos * istride, channel);
+            if (ipos + 1 < committed_samples)
+                s1 = get_current_sample(dsb, dsb->committedbuff, dsb->writelead,
+                                        dsb->committed_mixpos + (ipos + 1) * istride, channel);
+            else
+                s1 = get_current_sample(dsb, dsb->buffer->memory, dsb->buflen,
+                                        dsb->sec_mixpos + (ipos + 1) * istride, channel);
+            dsb->put(dsb, i * ostride, channel, s0 + (s1 - s0) * frac);
+        }
+    }
+
+    return max_ipos;
+}
+
+static BOOL use_fir(void)
+{
+    static int fir = -1;
+    if (fir < 0) {
+        char value[8];
+        DWORD len = GetEnvironmentVariableA("WINEPS4_SOUND_FIR", value, sizeof(value));
+        fir = len && len < sizeof(value) && value[0] == '1';
+    }
+    return fir;
+}
+
 static void cp_fields(IDirectSoundBufferImpl *dsb, UINT count, LONG64 *freqAccNum)
 {
     DWORD ipos, adv;
 
     if (dsb->freqAdjustNum == dsb->freqAdjustDen)
         adv = cp_fields_noresample(dsb, count); /* *freqAccNum is unmodified */
+    else if (!use_fir())
+        adv = cp_fields_resample_linear(dsb, count, freqAccNum);
     else
         adv = cp_fields_resample(dsb, count, freqAccNum);
 
