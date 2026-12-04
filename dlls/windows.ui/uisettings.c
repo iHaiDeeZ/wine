@@ -234,21 +234,28 @@ DEFINE_IINSPECTABLE( uisettings2, IUISettings2, struct uisettings, IUISettings_i
 
 static HRESULT WINAPI uisettings2_get_TextScaleFactor( IUISettings2 *iface, DOUBLE *value )
 {
-    FIXME( "iface %p, value %p stub!\n", iface, value );
-    return E_NOTIMPL;
+    /* PS4 (WinePS4 v00.97): Windows' default text size. E_NOTIMPL sent Steam's Chromium (libcef) into a
+     * recursion that asked again until its stack overflowed: steamwebhelper.exe ended every 10 s. */
+    TRACE( "iface %p, value %p\n", iface, value );
+    if (!value) return E_POINTER;
+    *value = 1.0;
+    return S_OK;
 }
 
 static HRESULT WINAPI uisettings2_add_TextScaleFactorChanged( IUISettings2 *iface, ITypedEventHandler_UISettings_IInspectable *handler,
         EventRegistrationToken *cookie )
 {
-    FIXME( "iface %p, handler %p, cookie %p stub!\n", iface, handler, cookie );
-    return E_NOTIMPL;
+    /* (the text size never changes: the handler is never called) */
+    TRACE( "iface %p, handler %p, cookie %p\n", iface, handler, cookie );
+    if (!cookie) return E_POINTER;
+    cookie->value = 0xdeadbeef;
+    return S_OK;
 }
 
 static HRESULT WINAPI uisettings2_remove_TextScaleFactorChanged( IUISettings2 *iface, EventRegistrationToken cookie )
 {
-    FIXME( "iface %p, cookie %#I64x stub!\n", iface, cookie.value );
-    return E_NOTIMPL;
+    TRACE( "iface %p, cookie %#I64x\n", iface, cookie.value );
+    return S_OK;
 }
 
 static const struct IUISettings2Vtbl uisettings2_vtbl =
