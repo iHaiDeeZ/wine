@@ -378,13 +378,66 @@ static void STDMETHODCALLTYPE dxgi_factory_UnregisterOcclusionStatus(IWineDXGIFa
     FIXME("iface %p, cookie %#lx stub!\n", iface, cookie);
 }
 
+/* PS4 (WinePS4 v01.01): a composition swapchain presents to the program's own window. Nothing on the console
+ * composes visuals (dcomp is minimal), and the programs seen use one swapchain filling their window (GTA IV's
+ * D3D12 renderer: CreateSwapChainForComposition, then a dcomp target for its window, one visual, Commit). */
+struct composition_window_search
+{
+    DWORD pid;
+    HWND window;
+    LONG area;
+};
+
+static BOOL CALLBACK find_composition_window(HWND window, LPARAM param)
+{
+    struct composition_window_search *search = (struct composition_window_search *)param;
+    DWORD pid = 0;
+    RECT rect;
+    LONG area;
+
+    GetWindowThreadProcessId(window, &pid);
+    if (pid != search->pid || !IsWindowVisible(window) || GetWindow(window, GW_OWNER)) return TRUE;
+    if (!GetClientRect(window, &rect)) return TRUE;
+    area = (rect.right - rect.left) * (rect.bottom - rect.top);
+    if (!search->window || area > search->area)
+    {
+        search->window = window;
+        search->area = area;
+    }
+    return TRUE;
+}
+
 static HRESULT STDMETHODCALLTYPE dxgi_factory_CreateSwapChainForComposition(IWineDXGIFactory *iface,
         IUnknown *device, const DXGI_SWAP_CHAIN_DESC1 *desc, IDXGIOutput *output, IDXGISwapChain1 **swapchain)
 {
-    FIXME("iface %p, device %p, desc %p, output %p, swapchain %p stub!\n",
+    struct composition_window_search search = { GetCurrentProcessId() };
+    DXGI_SWAP_CHAIN_DESC1 window_desc;
+    HWND window;
+
+    TRACE("iface %p, device %p, desc %p, output %p, swapchain %p.\n",
             iface, device, desc, output, swapchain);
 
-    return E_NOTIMPL;
+    if (!device || !desc || !swapchain)
+        return DXGI_ERROR_INVALID_CALL;
+
+    window = GetActiveWindow();
+    if (!window)
+    {
+        EnumWindows(find_composition_window, (LPARAM)&search);
+        window = search.window;
+    }
+    if (!window)
+    {
+        ERR("A composition swapchain, and the program has no window to show it in.\n");
+        return E_NOTIMPL;
+    }
+
+    window_desc = *desc;
+    window_desc.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
+    window_desc.Scaling = DXGI_SCALING_STRETCH;
+    MESSAGE("dxgi: a composition swapchain (%ux%u) presents to the program's window %p.\n",
+            desc->Width, desc->Height, window);
+    return IWineDXGIFactory_CreateSwapChainForHwnd(iface, device, window, &window_desc, NULL, output, swapchain);
 }
 
 static UINT STDMETHODCALLTYPE dxgi_factory_GetCreationFlags(IWineDXGIFactory *iface)
