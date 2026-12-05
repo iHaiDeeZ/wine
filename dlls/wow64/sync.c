@@ -251,6 +251,38 @@ done:
     if (!ret && prev) *prev = before;
     return ret;
 }
+
+/* (v01.17) GTA IV reads QueryPerformanceCounter and yields (Sleep(0), SwitchToThread) many thousand times
+ * a second, each a crossing into the Unix side. The counter comes from the CPU's time stamp counter (the
+ * PS4's runs at a fixed rate on all cores), scaled and put in step with ntdll's own counter when the table
+ * was asked for; a yield goes to the kernel directly. Counted for the request profile 1024 at a time. */
+static unsigned int fs_qpc_count, fs_yield_count;
+
+static inline void fs_count( unsigned int *local, volatile unsigned int *shared )
+{
+    if (!(++*local & 1023)) __sync_fetch_and_add( shared, 1024 );
+}
+
+static BOOL fs_qpc( LARGE_INTEGER *counter, LARGE_INTEGER *frequency )
+{
+    long long d;
+
+    if (!fs_on() || !fs.tsc_mul) return FALSE;
+    d = (long long)(ps4fs_rdtsc() - fs.tsc_base);
+    if (d < 0) d = 0;
+    counter->QuadPart = fs.ticks_base + (unsigned long long)(((unsigned __int128)d * fs.tsc_mul) >> 32);
+    if (frequency) frequency->QuadPart = 10000000;
+    fs_count( &fs_qpc_count, &fs.head->n_pe_qpc );
+    return TRUE;
+}
+
+static BOOL fs_yield(void)
+{
+    if (!fs_on() || !fs.yield) return FALSE;
+    ps4fs_syscall( PS4FS_SYS_sched_yield, 0, 0, 0, 0, 0 );
+    fs_count( &fs_yield_count, &fs.head->n_pe_yield );
+    return TRUE;
+}
 #endif /* __x86_64__ */
 
 
@@ -716,6 +748,9 @@ NTSTATUS WINAPI wow64_NtDelayExecution( UINT *args )
     BOOLEAN alertable = get_ulong( &args );
     const LARGE_INTEGER *timeout = get_ptr( &args );
 
+#ifdef __x86_64__
+    if (!alertable && timeout && !timeout->QuadPart && fs_yield()) return STATUS_SUCCESS;  /* Sleep(0) */
+#endif
     return NtDelayExecution( alertable, timeout );
 }
 
@@ -1327,6 +1362,9 @@ NTSTATUS WINAPI wow64_NtQueryPerformanceCounter( UINT *args )
     LARGE_INTEGER *counter = get_ptr( &args );
     LARGE_INTEGER *frequency = get_ptr( &args );
 
+#ifdef __x86_64__
+    if (fs_qpc( counter, frequency )) return STATUS_SUCCESS;
+#endif
     return NtQueryPerformanceCounter( counter, frequency );
 }
 
@@ -2085,6 +2123,9 @@ NTSTATUS WINAPI wow64_NtWriteRequestData( UINT *args )
  */
 NTSTATUS WINAPI wow64_NtYieldExecution( UINT *args )
 {
+#ifdef __x86_64__
+    if (fs_yield()) return STATUS_SUCCESS;
+#endif
     return NtYieldExecution();
 }
 

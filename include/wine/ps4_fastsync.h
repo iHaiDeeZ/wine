@@ -60,7 +60,8 @@ struct ps4fs_head
     unsigned int next_wait;
     /* counts for the request profile (since the last report) */
     volatile unsigned int n_ops, n_waits, n_slept, n_woken, n_slices, n_full, n_quick, n_pe, n_pe_quick;
-    unsigned int pad[1024 - 19];
+    volatile unsigned int n_pe_qpc, n_pe_yield;  /* (v01.17) wow64.dll's timer reads and yields */
+    unsigned int pad[1024 - 21];
 };
 
 /* what wow64.dll is told (PS4FS_INFO_CLASS); head NULL: no fast path */
@@ -74,6 +75,11 @@ struct ps4fs_info
     unsigned int       cache_entries;  /* blocks */
     int                pid;
     unsigned int       pad;
+    /* (v01.17) the performance counter (100 ns ticks) from the CPU's time stamp counter, in step with
+     * ntdll's monotonic_counter(): ticks = ticks_base + ((tsc - tsc_base) * tsc_mul) >> 32; tsc_mul 0: off */
+    unsigned long long tsc_base, ticks_base, tsc_mul;
+    unsigned int       yield;          /* (v01.17) yields straight to the kernel */
+    unsigned int       pad2;
 };
 
 /* --- the kernel --- */
@@ -108,6 +114,7 @@ static inline long long ps4fs_syscall( long long number, long long a, long long 
 #define PS4FS_SYS_kill          37
 #define PS4FS_SYS_thr_self      432
 #define PS4FS_SYS_thr_kill      433
+#define PS4FS_SYS_sched_yield   331
 #define PS4FS_SYS_umtx_op       454
 #define PS4FS_UMTX_WAIT         2    /* compares a 64-bit word */
 #define PS4FS_UMTX_WAKE         3
@@ -115,6 +122,13 @@ static inline long long ps4fs_syscall( long long number, long long a, long long 
 #define PS4FS_ESRCH             3
 
 struct ps4fs_timespec { long long sec, nsec; };
+
+static inline unsigned long long ps4fs_rdtsc( void )
+{
+    unsigned int lo, hi;
+    __asm__ volatile( "rdtsc" : "=a" (lo), "=d" (hi) );
+    return ((unsigned long long)hi << 32) | lo;
+}
 
 static inline void ps4fs_wake( volatile void *addr, int count )
 {

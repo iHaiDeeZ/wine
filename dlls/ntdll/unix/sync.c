@@ -561,6 +561,8 @@ static struct inproc_sync inproc_sync_cache_initial_block[INPROC_SYNC_CACHE_BLOC
 #ifdef __PS4_WINE__
 #include "wine/ps4_fastsync.h"
 extern int ps4ns_pe_info( struct ps4fs_info *info );
+extern unsigned long long ps4ns_tsc_frequency( void );
+static inline ULONGLONG monotonic_counter(void);
 
 /* (v01.14) NtQueryInformationProcess( PS4FS_INFO_CLASS ): the fast waits' table and this cache, for wow64.dll's
  * 32-bit fast path (dlls/wow64/sync.c), which reads the cache's entries without taking references: the
@@ -579,6 +581,23 @@ NTSTATUS ps4_fast_sync_info( void *buf, ULONG size )
     info->cache = (void **)inproc_sync_cache;
     info->cache_block = INPROC_SYNC_CACHE_BLOCK_SIZE;
     info->cache_entries = INPROC_SYNC_CACHE_ENTRIES;
+    if (info->tsc_mul)  /* (v01.17: ps4ns_pe_info says the timer is wanted) the counter's zero, read between two TSC reads */
+    {
+        unsigned long long freq = ps4ns_tsc_frequency(), t0, t1;
+        ULONGLONG ticks;
+
+        if (freq < 1000000)
+            info->tsc_mul = 0;
+        else
+        {
+            t0 = ps4fs_rdtsc();
+            ticks = monotonic_counter();
+            t1 = ps4fs_rdtsc();
+            info->tsc_base = t0 + (t1 - t0) / 2;
+            info->ticks_base = ticks;
+            info->tsc_mul = (10000000ull << 32) / freq;
+        }
+    }
     return STATUS_SUCCESS;
 }
 #endif
