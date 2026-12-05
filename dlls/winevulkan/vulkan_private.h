@@ -55,6 +55,8 @@ BOOL wine_vk_is_type_wrapped(VkObjectType type);
 
 NTSTATUS init_vulkan(void *args);
 NTSTATUS wow64_init_vulkan(void *args);
+NTSTATUS wine_vk_batch(void *args);
+NTSTATUS wow64_wine_vk_batch(void *args);
 
 NTSTATUS vk_is_available_instance_function(void *arg);
 NTSTATUS vk_is_available_device_function(void *arg);

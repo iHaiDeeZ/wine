@@ -145,6 +145,12 @@ struct is_available_device_function_params
     const char *name;
 };
 
+#if defined(__i386__) && !defined(WINE_UNIX_LIB)
+/* WinePS4: a 32-bit program's calls go through the batching (loader.c) */
+NTSTATUS wine_vk_call(unsigned int code, void *params);
+#define UNIX_CALL(code, params) wine_vk_call(unix_ ## code, params)
+#else
 #define UNIX_CALL(code, params) WINE_UNIX_CALL(unix_ ## code, params)
+#endif
 
 #endif /* __WINE_VULKAN_LOADER_H */

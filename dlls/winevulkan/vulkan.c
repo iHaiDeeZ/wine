@@ -1025,3 +1025,38 @@ NTSTATUS vk_is_available_device_function32(void *arg)
     } *params = arg;
     return is_available_device_function(UlongToPtr(params->device), UlongToPtr(params->name));
 }
+
+/* WinePS4 (v01.06): a 32-bit thread's batched calls (loader.c's batching): records of {code, size} and the
+ * call's parameters, their arrays copied in after them; each is run by its thunk, in order. Only thunks that
+ * read the program's data as it is, and return nothing, are ever batched. */
+NTSTATUS wine_vk_batch(void *args)
+{
+    return STATUS_NOT_SUPPORTED;  /* (64-bit programs' calls aren't batched) */
+}
+
+#ifdef _WIN64
+NTSTATUS wow64_wine_vk_batch(void *args)
+{
+    extern const unixlib_entry_t __wine_unix_call_wow64_funcs[];
+    struct
+    {
+        PTR32 data;
+        UINT32 size;
+    } *params = args;
+    const char *p = UlongToPtr(params->data), *end = p + params->size;
+
+    while (p + 8 <= end)
+    {
+        const UINT32 *header = (const UINT32 *)p;
+
+        if (header[0] >= unix_wine_vk_batch || header[1] < 8 || header[1] > (UINT32)(end - p))
+        {
+            ERR("a broken batch record (code %u, size %u)\n", header[0], header[1]);
+            return STATUS_INVALID_PARAMETER;
+        }
+        __wine_unix_call_wow64_funcs[header[0]]((void *)(p + 8));
+        p += header[1];
+    }
+    return STATUS_SUCCESS;
+}
+#endif

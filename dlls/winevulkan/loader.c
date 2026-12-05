@@ -857,3 +857,326 @@ HRESULT WINAPI DllUnregisterServer(void)
 
     return S_OK;
 }
+
+#if defined(__i386__) && !defined(WINE_UNIX_LIB)
+
+/* WinePS4 (v01.06): a 32-bit program's Vulkan calls, batched. On the PS4 each Unix call of a 32-bit program
+ * sets the FS base twice by system call (about 1.2 us each: the CPU's wrfsbase is off and the kernel has no
+ * user LDT), and DXVK makes several Vulkan calls a draw: GTA IV's submit thread spent two thirds of its time
+ * crossing. The vkCmd* calls whose Unix thunk reads the program's data as it is (loader_batch.h, made by
+ * WinePS4's scripts/gen-vk-batch.py), and template updates, are recorded with copies of the arrays they point
+ * to in a buffer of the thread's, and the next other call of the thread first sends the buffer in one Unix
+ * call (wine_vk_batch, vulkan.c), which runs them in order. A command buffer is always ended
+ * (vkEndCommandBuffer: not batched) on the thread that recorded it, before it is submitted.
+ *
+ *   WINEPS4_VK_BATCH=0      every call crosses by itself, as before (Settings > Diagnostics)
+ *   WINEPS4_VK_BATCH_LOG=1  every 10 s in wine.log: calls batched, batches sent, the calls that sent them */
+
+#define BATCH_SIZE (256 * 1024)
+
+struct batch
+{
+    char *buf;
+    unsigned int used;   /* bytes recorded */
+    unsigned int start;  /* the record being written */
+};
+
+static DWORD batch_tls = TLS_OUT_OF_INDEXES;
+static int batch_on = -1;  /* -1: not read yet */
+static int batch_log;
+static LONG batch_calls, batch_sent, batch_direct;
+static LONG batch_causes[unix_count];
+static DWORD batch_log_time;
+
+static void batch_init(void)
+{
+    char value[8];
+    DWORD len;
+
+    len = GetEnvironmentVariableA("WINEPS4_VK_BATCH", value, sizeof(value));
+    batch_on = !(len == 1 && value[0] == '0');
+    len = GetEnvironmentVariableA("WINEPS4_VK_BATCH_LOG", value, sizeof(value));
+    batch_log = len == 1 && value[0] == '1';
+    if (batch_on && (batch_tls = TlsAlloc()) == TLS_OUT_OF_INDEXES) batch_on = 0;
+    if (batch_log) MESSAGE("wineps4 vulkan: 32-bit calls %s\n", batch_on ? "batched" : "not batched (WINEPS4_VK_BATCH=0)");
+}
+
+static struct batch *batch_get(void)
+{
+    struct batch *b = TlsGetValue(batch_tls);
+
+    if (b) return b;
+    if (!(b = calloc(1, sizeof(*b))) || !(b->buf = malloc(BATCH_SIZE)))
+    {
+        free(b);
+        return NULL;
+    }
+    TlsSetValue(batch_tls, b);  /* (kept for the thread's life: winevulkan takes no thread detach) */
+    return b;
+}
+
+static inline unsigned int batch_align(unsigned int n) { return (n + 7) & ~7u; }
+
+/* the record's copy of the call's parameters (loader_batch.h) */
+static void *batch_params(const void *params, unsigned int size)
+{
+    struct batch *b = TlsGetValue(batch_tls);
+    void *p;
+
+    if (b->used + batch_align(size) > BATCH_SIZE) return NULL;
+    p = b->buf + b->used;
+    memcpy(p, params, size);
+    b->used += batch_align(size);
+    return p;
+}
+
+/* a copy of what *ptr points to, size bytes, in the record; *ptr then points to the copy */
+static BOOL batch_copy(const void **ptr, size_t size)
+{
+    struct batch *b = TlsGetValue(batch_tls);
+
+    if (!*ptr || !size) return TRUE;
+    if (size > BATCH_SIZE || b->used + batch_align(size) > BATCH_SIZE) return FALSE;
+    memcpy(b->buf + b->used, *ptr, size);
+    *ptr = b->buf + b->used;
+    b->used += batch_align(size);
+    return TRUE;
+}
+
+/* descriptor update templates: the size of the data an update with each reads */
+struct template_size { UINT64 handle; unsigned int size; };
+static struct template_size template_sizes[4096];  /* open addressing; handle 0: free */
+static SRWLOCK template_lock = SRWLOCK_INIT;
+
+static unsigned int template_slot(UINT64 handle)
+{
+    return (unsigned int)((handle ^ (handle >> 21) ^ (handle >> 42)) * 2654435761u) % ARRAY_SIZE(template_sizes);
+}
+
+static unsigned int template_size(UINT64 handle)
+{
+    unsigned int i, n, size = 0;
+
+    AcquireSRWLockShared(&template_lock);
+    for (i = template_slot(handle), n = 0; n < ARRAY_SIZE(template_sizes) && template_sizes[i].handle; n++)
+    {
+        if (template_sizes[i].handle == handle) { size = template_sizes[i].size; break; }
+        i = (i + 1) % ARRAY_SIZE(template_sizes);
+    }
+    ReleaseSRWLockShared(&template_lock);
+    return size;
+}
+
+static void template_set(UINT64 handle, unsigned int size)
+{
+    unsigned int i, n;
+
+    AcquireSRWLockExclusive(&template_lock);
+    for (i = template_slot(handle), n = 0; n < ARRAY_SIZE(template_sizes); n++)
+    {
+        if (!template_sizes[i].handle || template_sizes[i].handle == handle)
+        {
+            template_sizes[i].handle = handle;
+            template_sizes[i].size = size;
+            break;
+        }
+        i = (i + 1) % ARRAY_SIZE(template_sizes);
+    }
+    ReleaseSRWLockExclusive(&template_lock);
+}
+
+static void template_forget(UINT64 handle)
+{
+    unsigned int i, n;
+
+    /* (kept as a tombstone of size 0: an update with an unknown template crosses by itself) */
+    AcquireSRWLockExclusive(&template_lock);
+    for (i = template_slot(handle), n = 0; n < ARRAY_SIZE(template_sizes) && template_sizes[i].handle; n++)
+    {
+        if (template_sizes[i].handle == handle) { template_sizes[i].size = 0; break; }
+        i = (i + 1) % ARRAY_SIZE(template_sizes);
+    }
+    ReleaseSRWLockExclusive(&template_lock);
+}
+
+static unsigned int template_data_size(const VkDescriptorUpdateTemplateCreateInfo *info)
+{
+    unsigned int i, size = 0, end, elem;
+
+    if (!info) return 0;
+    for (i = 0; i < info->descriptorUpdateEntryCount; i++)
+    {
+        const VkDescriptorUpdateTemplateEntry *e = &info->pDescriptorUpdateEntries[i];
+
+        if (!e->descriptorCount) continue;
+        switch (e->descriptorType)
+        {
+        case VK_DESCRIPTOR_TYPE_SAMPLER:
+        case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+        case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+            elem = sizeof(VkDescriptorImageInfo);
+            break;
+        case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+        case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+            elem = sizeof(VkBufferView);
+            break;
+        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+            elem = sizeof(VkDescriptorBufferInfo);
+            break;
+        case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+            end = e->offset + e->descriptorCount;  /* (the count is bytes) */
+            if (end > size) size = end;
+            continue;
+        case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+            elem = sizeof(VkAccelerationStructureKHR);
+            break;
+        default:
+            return 0;  /* (a kind not known here: its updates cross by themselves) */
+        }
+        end = e->offset + e->stride * (e->descriptorCount - 1) + elem;
+        if (end > size) size = end;
+    }
+    return size;
+}
+
+#include "loader_batch.h"
+
+/* 1: recorded; 0: no room; -1: never batched */
+static int batch_record(struct batch *b, unsigned int code, const void *params)
+{
+    unsigned int *header;
+    int ret;
+
+    if (b->used + 8 > BATCH_SIZE) return 0;
+    b->start = b->used;
+    b->used += 8;
+    switch (code)
+    {
+    case unix_vkUpdateDescriptorSetWithTemplate:
+    {
+        const struct vkUpdateDescriptorSetWithTemplate_params *in = params;
+        unsigned int size = template_size(in->descriptorUpdateTemplate);
+        struct vkUpdateDescriptorSetWithTemplate_params *p;
+
+        if (!size) { ret = -1; break; }
+        ret = (p = batch_params(params, sizeof(*p))) && batch_copy(&p->pData, size);
+        break;
+    }
+    case unix_vkCmdPushDescriptorSetWithTemplate:
+    case unix_vkCmdPushDescriptorSetWithTemplateKHR:
+    {
+        const struct vkCmdPushDescriptorSetWithTemplate_params *in = params;
+        unsigned int size = template_size(in->descriptorUpdateTemplate);
+        struct vkCmdPushDescriptorSetWithTemplate_params *p;
+
+        C_ASSERT(sizeof(struct vkCmdPushDescriptorSetWithTemplate_params) == sizeof(struct vkCmdPushDescriptorSetWithTemplateKHR_params));
+        if (!size) { ret = -1; break; }
+        ret = (p = batch_params(params, sizeof(*p))) && batch_copy(&p->pData, size);
+        break;
+    }
+    default:
+        ret = batch_record_generated(code, params);
+        break;
+    }
+    if (ret != 1)
+    {
+        b->used = b->start;  /* (nothing of it kept) */
+        return ret;
+    }
+    header = (unsigned int *)(b->buf + b->start);
+    header[0] = code;
+    header[1] = b->used - b->start;
+    return 1;
+}
+
+static void batch_log_now(void)
+{
+    LONG causes[unix_count];
+    unsigned int i, k, top[6] = {0};
+    char text[512];
+    int len;
+
+    memcpy(causes, batch_causes, sizeof(causes));
+    memset(batch_causes, 0, sizeof(batch_causes));
+    for (k = 0; k < ARRAY_SIZE(top); k++)
+    {
+        top[k] = unix_count;
+        for (i = 0; i < unix_count; i++)
+            if (causes[i] && (top[k] == unix_count || causes[i] > causes[top[k]])) top[k] = i;
+        if (top[k] == unix_count) break;
+        causes[top[k]] = -causes[top[k]];  /* (taken: negative) */
+    }
+    len = snprintf(text, sizeof(text), "wineps4 vulkan: the last 10 s: %ld calls batched, sent in %ld batches; %ld "
+                   "crossed by themselves; batches sent by:", batch_calls, batch_sent, batch_direct);
+    for (k = 0; k < ARRAY_SIZE(top) && top[k] != unix_count && len < (int)sizeof(text) - 64; k++)
+        len += snprintf(text + len, sizeof(text) - len, " %s %ld", unix_call_names[top[k]], -causes[top[k]]);
+    MESSAGE("%s\n", text);
+    batch_calls = batch_sent = batch_direct = 0;
+}
+
+static void batch_flush(struct batch *b, unsigned int cause)
+{
+    struct { const void *data; unsigned int size; } params;
+
+    if (!b || !b->used) return;
+    params.data = b->buf;
+    params.size = b->used;
+    WINE_UNIX_CALL(unix_wine_vk_batch, &params);
+    b->used = 0;
+    if (batch_log)
+    {
+        DWORD now = GetTickCount();
+
+        batch_sent++;
+        if (cause < unix_count) batch_causes[cause]++;
+        if (now - batch_log_time >= 10000)
+        {
+            if (batch_log_time) batch_log_now();
+            batch_log_time = now;
+        }
+    }
+}
+
+NTSTATUS wine_vk_call(unsigned int code, void *params)
+{
+    struct batch *b = NULL;
+    NTSTATUS status;
+    int ret;
+
+    if (batch_on == -1) batch_init();
+    if (batch_on && (b = batch_get()))
+    {
+        if ((ret = batch_record(b, code, params)) == 0)
+        {
+            batch_flush(b, unix_count);  /* (full: sent, and tried once more) */
+            ret = batch_record(b, code, params);
+        }
+        if (ret == 1)
+        {
+            if (batch_log) batch_calls++;
+            return STATUS_SUCCESS;
+        }
+        batch_flush(b, code);
+        if (batch_log) batch_direct++;
+    }
+
+    if (code == unix_vkDestroyDescriptorUpdateTemplate || code == unix_vkDestroyDescriptorUpdateTemplateKHR)
+        template_forget(((struct vkDestroyDescriptorUpdateTemplate_params *)params)->descriptorUpdateTemplate);
+    status = WINE_UNIX_CALL(code, params);
+    if ((code == unix_vkCreateDescriptorUpdateTemplate || code == unix_vkCreateDescriptorUpdateTemplateKHR) && !status)
+    {
+        struct vkCreateDescriptorUpdateTemplate_params *p = params;
+
+        C_ASSERT(sizeof(struct vkCreateDescriptorUpdateTemplate_params) == sizeof(struct vkCreateDescriptorUpdateTemplateKHR_params));
+        if (p->result == VK_SUCCESS && p->pDescriptorUpdateTemplate)
+            template_set(*p->pDescriptorUpdateTemplate, template_data_size(p->pCreateInfo));
+    }
+    return status;
+}
+
+#endif  /* __i386__ */

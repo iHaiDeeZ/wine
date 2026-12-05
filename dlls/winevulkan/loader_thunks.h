@@ -694,6 +694,7 @@ enum unix_call
     unix_vkWaitSemaphoresKHR,
     unix_vkWriteAccelerationStructuresPropertiesKHR,
     unix_vkWriteMicromapsPropertiesEXT,
+    unix_wine_vk_batch,  /* WinePS4: a 32-bit thread's batched calls (loader.c, vulkan.c) */
     unix_count,
 };
 
