@@ -1690,6 +1690,12 @@ size_t server_init_process(void)
             {
                 inproc_device_fd = wine_server_receive_fd( &handle );
                 assert( handle == reply->inproc_device );
+#ifdef __PS4_WINE__
+                {
+                    extern int ps4ns_attach( int fd );
+                    if (ps4ns_attach( inproc_device_fd )) inproc_device_fd = -1;
+                }
+#endif
             }
         }
     }

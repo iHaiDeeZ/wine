@@ -63,6 +63,9 @@
 #ifdef HAVE_LINUX_NTSYNC_H
 # include <linux/ntsync.h>
 #endif
+#ifndef NTSYNC_IOCTL
+# define NTSYNC_IOCTL ioctl
+#endif
 
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
@@ -313,7 +316,7 @@ static unsigned int validate_open_object_attributes( const OBJECT_ATTRIBUTES *at
 
 static NTSTATUS linux_release_semaphore_obj( int obj, ULONG count, ULONG *prev_count )
 {
-    if (ioctl( obj, NTSYNC_IOC_SEM_RELEASE, &count ) < 0)
+    if (NTSYNC_IOCTL( obj, NTSYNC_IOC_SEM_RELEASE, &count ) < 0)
     {
         if (errno == EOVERFLOW) return STATUS_SEMAPHORE_LIMIT_EXCEEDED;
         return errno_to_status( errno );
@@ -325,7 +328,7 @@ static NTSTATUS linux_release_semaphore_obj( int obj, ULONG count, ULONG *prev_c
 static NTSTATUS linux_query_semaphore_obj( int obj, SEMAPHORE_BASIC_INFORMATION *info )
 {
     struct ntsync_sem_args args = {0};
-    if (ioctl( obj, NTSYNC_IOC_SEM_READ, &args ) < 0) return errno_to_status( errno );
+    if (NTSYNC_IOCTL( obj, NTSYNC_IOC_SEM_READ, &args ) < 0) return errno_to_status( errno );
     info->CurrentCount = args.count;
     info->MaximumCount = args.max;
     return STATUS_SUCCESS;
@@ -334,7 +337,7 @@ static NTSTATUS linux_query_semaphore_obj( int obj, SEMAPHORE_BASIC_INFORMATION 
 static NTSTATUS linux_set_event_obj( int obj, LONG *prev_state )
 {
     __u32 prev;
-    if (ioctl( obj, NTSYNC_IOC_EVENT_SET, &prev ) < 0) return errno_to_status( errno );
+    if (NTSYNC_IOCTL( obj, NTSYNC_IOC_EVENT_SET, &prev ) < 0) return errno_to_status( errno );
     if (prev_state) *prev_state = prev;
     return STATUS_SUCCESS;
 }
@@ -342,7 +345,7 @@ static NTSTATUS linux_set_event_obj( int obj, LONG *prev_state )
 static NTSTATUS linux_reset_event_obj( int obj, LONG *prev_state )
 {
     __u32 prev;
-    if (ioctl( obj, NTSYNC_IOC_EVENT_RESET, &prev ) < 0) return errno_to_status( errno );
+    if (NTSYNC_IOCTL( obj, NTSYNC_IOC_EVENT_RESET, &prev ) < 0) return errno_to_status( errno );
     if (prev_state) *prev_state = prev;
     return STATUS_SUCCESS;
 }
@@ -350,7 +353,7 @@ static NTSTATUS linux_reset_event_obj( int obj, LONG *prev_state )
 static NTSTATUS linux_pulse_event_obj( int obj, LONG *prev_state )
 {
     __u32 prev;
-    if (ioctl( obj, NTSYNC_IOC_EVENT_PULSE, &prev ) < 0) return errno_to_status( errno );
+    if (NTSYNC_IOCTL( obj, NTSYNC_IOC_EVENT_PULSE, &prev ) < 0) return errno_to_status( errno );
     if (prev_state) *prev_state = prev;
     return STATUS_SUCCESS;
 }
@@ -358,7 +361,7 @@ static NTSTATUS linux_pulse_event_obj( int obj, LONG *prev_state )
 static NTSTATUS linux_query_event_obj( int obj, EVENT_BASIC_INFORMATION *info )
 {
     struct ntsync_event_args args = {0};
-    if (ioctl( obj, NTSYNC_IOC_EVENT_READ, &args ) < 0) return errno_to_status( errno );
+    if (NTSYNC_IOCTL( obj, NTSYNC_IOC_EVENT_READ, &args ) < 0) return errno_to_status( errno );
     info->EventType = args.manual ? NotificationEvent : SynchronizationEvent;
     info->EventState = args.signaled;
     return STATUS_SUCCESS;
@@ -367,7 +370,7 @@ static NTSTATUS linux_query_event_obj( int obj, EVENT_BASIC_INFORMATION *info )
 static NTSTATUS linux_release_mutex_obj( int obj, LONG *prev_count )
 {
     struct ntsync_mutex_args args = {.owner = GetCurrentThreadId()};
-    if (ioctl( obj, NTSYNC_IOC_MUTEX_UNLOCK, &args ) < 0)
+    if (NTSYNC_IOCTL( obj, NTSYNC_IOC_MUTEX_UNLOCK, &args ) < 0)
     {
         if (errno == EOVERFLOW) return STATUS_MUTANT_LIMIT_EXCEEDED;
         if (errno == EPERM) return STATUS_MUTANT_NOT_OWNED;
@@ -380,7 +383,7 @@ static NTSTATUS linux_release_mutex_obj( int obj, LONG *prev_count )
 static NTSTATUS linux_query_mutex_obj( int obj, MUTANT_BASIC_INFORMATION *info )
 {
     struct ntsync_mutex_args args = {0};
-    if (ioctl( obj, NTSYNC_IOC_MUTEX_READ, &args ) < 0)
+    if (NTSYNC_IOCTL( obj, NTSYNC_IOC_MUTEX_READ, &args ) < 0)
     {
         if (errno == EOWNERDEAD)
         {
@@ -429,7 +432,7 @@ static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_
     if (type != WaitAll || count == 1) request = NTSYNC_IOC_WAIT_ANY;
     else request = NTSYNC_IOC_WAIT_ALL;
 
-    do { ret = ioctl( device, request, &args ); }
+    do { ret = NTSYNC_IOCTL( device, request, &args ); }
     while (ret < 0 && errno == EINTR);
 
     if (!ret)
@@ -635,7 +638,11 @@ static void release_inproc_sync( struct inproc_sync *sync )
     LONG ref = InterlockedDecrement( &sync->refcount );
 
     assert( ref >= 0 );
+#ifdef __PS4_WINE__
+    (void)ref; (void)fd;  /* (numbers, not descriptors: wineserver frees the object) */
+#else
     if (!ref) close( fd );
+#endif
 }
 
 static struct inproc_sync *get_cached_inproc_sync( HANDLE handle )
@@ -674,12 +681,18 @@ static NTSTATUS get_server_inproc_sync( HANDLE handle, struct inproc_sync *sync 
         req->handle = wine_server_obj_handle( handle );
         if (!(ret = wine_server_call( req )))
         {
-            obj_handle_t fd_handle;
             sync->refcount = 1;
+#ifdef __PS4_WINE__
+            /* (port/ps4_ntsync.c: the object's number, its type in the low 3 bits) */
+            sync->fd = PS4NS_ID_BASE | (int)((unsigned int)reply->type >> 3);
+            sync->type = reply->type & 7;
+#else
+            obj_handle_t fd_handle;
             sync->fd = wine_server_receive_fd( &fd_handle );
             assert( wine_server_ptr_handle(fd_handle) == handle );
-            sync->access = reply->access;
             sync->type = reply->type;
+#endif
+            sync->access = reply->access;
             sync->closed = 0;
         }
     }
@@ -885,8 +898,13 @@ static int get_inproc_alert_fd(void)
         {
             if (!server_call_unlocked( req ))
             {
+#ifdef __PS4_WINE__
+                data->alert_fd = fd = (int)reply->handle;  /* (port/ps4_ntsync.c's number) */
+                (void)token;
+#else
                 data->alert_fd = fd = wine_server_receive_fd( &token );
                 assert( token == reply->handle );
+#endif
             }
         }
         SERVER_END_REQ;

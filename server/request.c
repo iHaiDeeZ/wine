@@ -356,6 +356,11 @@ static void ps4_prof_report( const struct timespec *now )
             len += snprintf( line + len, sizeof(line) - len, " pid %d %u", ps4_prof_procs[i].pid,
                              ps4_prof_procs[i].count );
     fprintf( stderr, "%s\n", line );
+    {
+        extern int ps4ns_stats( char *buf, int size );
+        ps4ns_stats( line, sizeof(line) );
+        fprintf( stderr, "wineps4: wineserver: %s\n", line );
+    }
     ps4_prof_reset();
 }
 

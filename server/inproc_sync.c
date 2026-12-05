@@ -47,9 +47,13 @@
 
 int get_inproc_device_fd(void)
 {
+#ifdef __PS4_WINE__
+    return ps4ns_device_fd();  /* (port/ps4_ntsync.c: the driver in shared memory) */
+#else
     static int fd = -2;
     if (fd == -2) fd = open( "/dev/ntsync", O_CLOEXEC | O_RDONLY );
     return fd;
+#endif
 }
 
 struct inproc_sync
@@ -104,7 +108,7 @@ struct inproc_sync *create_inproc_internal_sync( int manual, int signaled )
 
     if (!(event = alloc_object( &inproc_sync_ops ))) return NULL;
     event->type = INPROC_SYNC_INTERNAL;
-    event->fd   = ioctl( get_inproc_device_fd(), NTSYNC_IOC_CREATE_EVENT, &args );
+    event->fd   = NTSYNC_IOCTL( get_inproc_device_fd(), NTSYNC_IOC_CREATE_EVENT, &args );
     list_init( &event->entry );
 
     if (event->fd == -1)
@@ -123,7 +127,7 @@ struct inproc_sync *create_inproc_event_sync( int manual, int signaled )
 
     if (!(event = alloc_object( &inproc_sync_ops ))) return NULL;
     event->type = INPROC_SYNC_EVENT;
-    event->fd   = ioctl( get_inproc_device_fd(), NTSYNC_IOC_CREATE_EVENT, &args );
+    event->fd   = NTSYNC_IOCTL( get_inproc_device_fd(), NTSYNC_IOC_CREATE_EVENT, &args );
     list_init( &event->entry );
 
     if (event->fd == -1)
@@ -142,7 +146,7 @@ struct inproc_sync *create_inproc_mutex_sync( thread_id_t owner, unsigned int co
 
     if (!(mutex = alloc_object( &inproc_sync_ops ))) return NULL;
     mutex->type = INPROC_SYNC_MUTEX;
-    mutex->fd   = ioctl( get_inproc_device_fd(), NTSYNC_IOC_CREATE_MUTEX, &args );
+    mutex->fd   = NTSYNC_IOCTL( get_inproc_device_fd(), NTSYNC_IOC_CREATE_MUTEX, &args );
     list_add_tail( &inproc_mutexes, &mutex->entry );
 
     if (mutex->fd == -1)
@@ -161,7 +165,7 @@ struct inproc_sync *create_inproc_semaphore_sync( unsigned int initial, unsigned
 
     if (!(sem = alloc_object( &inproc_sync_ops ))) return NULL;
     sem->type = INPROC_SYNC_SEMAPHORE;
-    sem->fd   = ioctl( get_inproc_device_fd(), NTSYNC_IOC_CREATE_SEM, &args );
+    sem->fd   = NTSYNC_IOCTL( get_inproc_device_fd(), NTSYNC_IOC_CREATE_SEM, &args );
     list_init( &sem->entry );
 
     if (sem->fd == -1)
@@ -184,14 +188,14 @@ void signal_inproc_sync( struct inproc_sync *sync )
 {
     __u32 count;
     if (debug_level) fprintf( stderr, "set_inproc_event %d\n", sync->fd );
-    ioctl( sync->fd, NTSYNC_IOC_EVENT_SET, &count );
+    NTSYNC_IOCTL( sync->fd, NTSYNC_IOC_EVENT_SET, &count );
 }
 
 void reset_inproc_sync( struct inproc_sync *sync )
 {
     __u32 count;
     if (debug_level) fprintf( stderr, "reset_inproc_event %d\n", sync->fd );
-    ioctl( sync->fd, NTSYNC_IOC_EVENT_RESET, &count );
+    NTSYNC_IOCTL( sync->fd, NTSYNC_IOC_EVENT_RESET, &count );
 }
 
 static int inproc_sync_signal( struct object *obj, unsigned int access, int signal )
@@ -212,7 +216,11 @@ static void inproc_sync_destroy( struct object *obj )
     struct inproc_sync *sync = (struct inproc_sync *)obj;
     assert( obj->ops == &inproc_sync_ops );
     list_remove( &sync->entry );
+#ifdef __PS4_WINE__
+    ps4ns_destroy( sync->fd );
+#else
     close( sync->fd );
+#endif
 }
 
 void abandon_inproc_mutexes( thread_id_t tid )
@@ -220,7 +228,10 @@ void abandon_inproc_mutexes( thread_id_t tid )
     struct inproc_sync *mutex;
 
     LIST_FOR_EACH_ENTRY( mutex, &inproc_mutexes, struct inproc_sync, entry )
-        ioctl( mutex->fd, NTSYNC_IOC_MUTEX_KILL, &tid );
+        NTSYNC_IOCTL( mutex->fd, NTSYNC_IOC_MUTEX_KILL, &tid );
+#ifdef __PS4_WINE__
+    ps4ns_thread_gone( tid );
+#endif
 }
 
 static int get_obj_inproc_sync( struct object *obj, int *type )
@@ -301,7 +312,12 @@ DECL_HANDLER(get_inproc_sync_fd)
     reply->access = get_handle_access( current->process, req->handle );
 
     if ((fd = get_obj_inproc_sync( obj, &reply->type )) < 0) set_error( STATUS_NOT_IMPLEMENTED );
+#ifdef __PS4_WINE__
+    /* the object's number (port/ps4_ntsync.c) goes in the reply, with its type in the low 3 bits */
+    else reply->type = (int)(((unsigned int)fd & 0x0fffffff) << 3 | (unsigned int)reply->type);
+#else
     else send_client_fd( current->process, fd, req->handle );
+#endif
 
     release_object( obj );
 }
