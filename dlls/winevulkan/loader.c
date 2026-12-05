@@ -1149,7 +1149,7 @@ static void batch_log_now(void)
     {
         top[k] = unix_count;
         for (i = 0; i < unix_count; i++)
-            if (causes[i] && (top[k] == unix_count || causes[i] > causes[top[k]])) top[k] = i;
+            if (causes[i] > 0 && (top[k] == unix_count || causes[i] > causes[top[k]])) top[k] = i;
         if (top[k] == unix_count) break;
         causes[top[k]] = -causes[top[k]];  /* (taken: negative) */
     }
