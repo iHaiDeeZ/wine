@@ -1551,6 +1551,45 @@ static HKEY open_fonts_key(void)
     return hkey;
 }
 
+/* PS4 (WinePS4 v00.99): Wine's own fonts (its data folder's fonts\, Tahoma and the Liberation fonts there) as
+ * system fonts too. win32u lists them under HKLM's Fonts key only when it first finds them, and the console's
+ * registry had lost those values (v00.87 put back the package's system.reg): DirectWrite then had no TrueType
+ * font at all, and Steam's Chromium, finding no "Tahoma", fell back to the system font, which asked again,
+ * until its stack overflowed. */
+static void add_wine_data_fonts(WCHAR ***paths, size_t *capacity, size_t *count)
+{
+    static const WCHAR *masks[] = { L"*.ttf", L"*.ttc", L"*.otf" };
+    WCHAR dir[MAX_PATH], mask[MAX_PATH];
+    WIN32_FIND_DATAW data;
+    unsigned int i;
+    HANDLE find;
+    DWORD len;
+
+    len = GetEnvironmentVariableW(L"WINEDATADIR", dir, MAX_PATH);
+    if (!len || len >= MAX_PATH - 16) return;
+    if (!wcsncmp(dir, L"\\??\\", 4)) dir[1] = '\\';  /* NT path -> \\?\ path */
+    wcscat(dir, L"\\fonts\\");
+
+    for (i = 0; i < ARRAY_SIZE(masks); ++i)
+    {
+        wcscpy(mask, dir);
+        wcscat(mask, masks[i]);
+        if ((find = FindFirstFileW(mask, &data)) == INVALID_HANDLE_VALUE) continue;
+        do
+        {
+            WCHAR *path;
+
+            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            if (!dwrite_array_reserve((void **)paths, capacity, *count + 1, sizeof(**paths))) break;
+            if (!(path = malloc((wcslen(dir) + wcslen(data.cFileName) + 1) * sizeof(*path)))) break;
+            wcscpy(path, dir);
+            wcscat(path, data.cFileName);
+            (*paths)[(*count)++] = path;
+        } while (FindNextFileW(find, &data));
+        FindClose(find);
+    }
+}
+
 static HRESULT create_system_path_list(WCHAR ***ret, unsigned int *ret_count)
 {
     unsigned int index = 0, value_size, max_name_count;
@@ -1631,6 +1670,8 @@ static HRESULT create_system_path_list(WCHAR ***ret, unsigned int *ret_count)
 
     free(value);
     free(name);
+
+    add_wine_data_fonts(&paths, &capacity, &count);
 
     *ret = paths;
     *ret_count = count;
