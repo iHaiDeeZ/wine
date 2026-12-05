@@ -86,10 +86,22 @@ static inline long long ps4fs_syscall( long long number, long long a, long long 
     long long ret;
     unsigned char failed;
 
+#ifdef _WIN32
+    /* (v01.15) The PS4's CPU is an AMD: the kernel's SYSRET back leaves %ss's hidden attributes as they were
+     * in the kernel (after a sleep: unusable), which 64-bit code ignores but 32-bit code doesn't: wow64cpu
+     * goes back to the program with a far jump that keeps %ss, and its next stack access faulted (GTA IV's
+     * crash in v01.14). Loading %ss again (its selector unchanged) takes the GDT entry's attributes. The
+     * Unix side's calls are put right by the syscall dispatcher's own way back (the FS switch's full iret). */
+    __asm__ volatile( "syscall\n\tsetc %1\n\tmovw %%ss,%%cx\n\tmovw %%cx,%%ss"
+                      : "=a" (ret), "=qm" (failed), "+r" (r10), "+r" (r8)
+                      : "a" (number), "D" (a), "S" (b), "d" (c)
+                      : "rcx", "r9", "r11", "memory", "cc" );
+#else
     __asm__ volatile( "syscall\n\tsetc %1"
                       : "=a" (ret), "=qm" (failed), "+r" (r10), "+r" (r8)
                       : "a" (number), "D" (a), "S" (b), "d" (c)
                       : "rcx", "r9", "r11", "memory", "cc" );
+#endif
     return failed ? -ret : ret;  /* (failed: minus the error number) */
 }
 
