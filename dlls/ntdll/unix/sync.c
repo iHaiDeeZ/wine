@@ -558,6 +558,31 @@ struct inproc_sync
 static struct inproc_sync *inproc_sync_cache[INPROC_SYNC_CACHE_ENTRIES];
 static struct inproc_sync inproc_sync_cache_initial_block[INPROC_SYNC_CACHE_BLOCK_SIZE];
 
+#ifdef __PS4_WINE__
+#include "wine/ps4_fastsync.h"
+extern int ps4ns_pe_info( struct ps4fs_info *info );
+
+/* (v01.14) NtQueryInformationProcess( PS4FS_INFO_CLASS ): the fast waits' table and this cache, for wow64.dll's
+ * 32-bit fast path (dlls/wow64/sync.c), which reads the cache's entries without taking references: the
+ * table's numbers carry a generation, so an object gone since is seen as gone */
+NTSTATUS ps4_fast_sync_info( void *buf, ULONG size )
+{
+    struct ps4fs_info *info = buf;
+
+    if (size != sizeof(*info)) return STATUS_INFO_LENGTH_MISMATCH;
+    if (inproc_device_fd < 0 || !ps4ns_pe_info( info ))
+    {
+        memset( info, 0, sizeof(*info) );
+        return STATUS_SUCCESS;
+    }
+    if (!inproc_sync_cache[0]) inproc_sync_cache[0] = inproc_sync_cache_initial_block;
+    info->cache = (void **)inproc_sync_cache;
+    info->cache_block = INPROC_SYNC_CACHE_BLOCK_SIZE;
+    info->cache_entries = INPROC_SYNC_CACHE_ENTRIES;
+    return STATUS_SUCCESS;
+}
+#endif
+
 static inline unsigned int inproc_sync_handle_to_index( HANDLE handle, unsigned int *entry )
 {
     unsigned int idx = (wine_server_obj_handle(handle) >> 2) - 1;

@@ -31,6 +31,229 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(wow);
 
+#ifdef __x86_64__
+/* WinePS4 (v01.14): the fast waits' table (port/ps4_ntsync.c, include/wine/ps4_fastsync.h) used right here.
+ * A 32-bit program's every wait, SetEvent or ReleaseMutex crossed into Wine's Unix side, which on the PS4
+ * costs two switches of the thread's FS base (a kernel call each); GTA IV's job threads make ~35000 such
+ * calls a second, most on free locks. Here such a call is met without leaving Windows code: the objects
+ * are found through the Unix side's handle cache (dlls/ntdll/unix/sync.c), the table's lock taken with the
+ * Windows thread id as its holder (signals that come meanwhile wait for the unlock, like the Unix side's),
+ * and anything that has to sleep, is alertable with nothing ready, or isn't in the cache yet goes the
+ * normal way. Settings > Fast waits for 32-bit programs (WINEPS4_FAST_SYNC_32=0: off). */
+#include "wine/ps4_fastsync.h"
+
+struct fs_cache_entry  /* dlls/ntdll/unix/sync.c's struct inproc_sync */
+{
+    LONG           refcount;
+    int            fd;
+    unsigned int   access;
+    unsigned short type;
+    unsigned short closed;
+};
+
+enum { FS_UNKNOWN, FS_INTERNAL, FS_EVENT, FS_MUTEX, FS_SEMAPHORE };  /* enum inproc_sync_type */
+
+static struct ps4fs_info fs;
+static volatile LONG fs_state;  /* 0: not asked yet; 1: on; -1: off */
+
+static BOOL fs_on(void)
+{
+    struct ps4fs_info info;
+
+    if (fs_state) return fs_state > 0;
+    if (NtQueryInformationProcess( NtCurrentProcess(), (PROCESSINFOCLASS)PS4FS_INFO_CLASS, &info, sizeof(info), NULL ) || !info.head)
+    {
+        fs_state = -1;
+        return FALSE;
+    }
+    fs = info;
+    __sync_synchronize();
+    fs_state = 1;
+    return TRUE;
+}
+
+/* the object a handle stands for (its table number), if the cache has it: 0 if not */
+static unsigned int fs_lookup( HANDLE handle, unsigned short *type, unsigned int *access )
+{
+    ULONG h = HandleToULong( handle );
+    const struct fs_cache_entry *block, *e;
+    unsigned int idx, entry;
+
+    if (h >= 0xfffffffa || h < 4) return 0;
+    idx = (h >> 2) - 1;
+    entry = idx / fs.cache_block;
+    if (entry >= fs.cache_entries || !(block = ((struct fs_cache_entry **)fs.cache)[entry])) return 0;
+    e = &block[idx % fs.cache_block];
+    if (!e->refcount || e->closed) return 0;
+    *type = e->type;
+    *access = e->access;
+    if ((e->fd & ~0x3fffffff) != PS4FS_ID_BASE) return 0;
+    return e->fd;
+}
+
+static inline unsigned int fs_me( unsigned int tid )
+{
+    return 0x80000000u | tid;
+}
+
+static void fs_unlock(void)
+{
+    unsigned int sigs = ps4fs_unlock( fs.head );
+
+    if (sigs)  /* signals that came meanwhile: sent again (as the Unix side's pthread_kill) */
+    {
+        long long self = 0;
+        int sig;
+        ps4fs_syscall( PS4FS_SYS_thr_self, (long long)&self, 0, 0, 0, 0 );
+        for (sig = 1; sig < 32; sig++)
+            if (sigs & (1u << sig)) ps4fs_syscall( PS4FS_SYS_thr_kill, self, sig, 0, 0, 0 );
+    }
+}
+
+static BOOL fs_type_matches( unsigned short type, const struct ps4fs_obj *o )
+{
+    switch (type)
+    {
+    case FS_EVENT:
+    case FS_INTERNAL:  return o->type == PS4FS_EVENT;
+    case FS_MUTEX:     return o->type == PS4FS_MUTEX;
+    case FS_SEMAPHORE: return o->type == PS4FS_SEM;
+    }
+    return FALSE;
+}
+
+/* a wait met now, or STATUS_TIMEOUT for a poll; STATUS_NOT_IMPLEMENTED: the normal way */
+static NTSTATUS fs_wait( DWORD count, const HANDLE *handles, BOOL all, BOOLEAN alertable, const LARGE_INTEGER *timeout )
+{
+    unsigned int ids[MAXIMUM_WAIT_OBJECTS], access, tid, i, j;
+    unsigned short types[MAXIMUM_WAIT_OBJECTS];
+    struct ps4fs_obj *o, *objs = fs.objs;
+    NTSTATUS ret = STATUS_NOT_IMPLEMENTED;
+    BOOL poll = timeout && !timeout->QuadPart;
+
+    if (!count || count > MAXIMUM_WAIT_OBJECTS || !fs_on()) return STATUS_NOT_IMPLEMENTED;
+    for (i = 0; i < count; i++)
+    {
+        if (!(ids[i] = fs_lookup( handles[i], &types[i], &access )) || !(access & SYNCHRONIZE))
+            return STATUS_NOT_IMPLEMENTED;
+        if (all) for (j = 0; j < i; j++) if (ids[j] == ids[i]) return STATUS_NOT_IMPLEMENTED;
+    }
+    if (count == 1) all = FALSE;
+    tid = HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
+
+    /* a poll nothing can meet: no lock (as the Unix side's v01.13 one) */
+    if (poll && !alertable && !all)
+    {
+        for (i = 0; i < count; i++)
+            if (!(o = ps4fs_get( objs, ids[i] )) || ps4fs_can_take( o, tid )) break;
+        if (i == count)
+        {
+            __sync_fetch_and_add( &fs.head->n_pe_quick, 1 );
+            return STATUS_TIMEOUT;
+        }
+    }
+
+    ps4fs_lock( fs.head, fs_me( tid ), fs.pid );
+    for (i = 0; i < count; i++)
+        if (!(o = ps4fs_get( objs, ids[i] )) || !fs_type_matches( types[i], o )) goto done;
+    if (all)
+    {
+        for (i = 0; i < count; i++)
+        {
+            o = ps4fs_get( objs, ids[i] );
+            if (!ps4fs_can_take( o, tid )) break;
+            if (o->dead) goto done;  /* (abandoned: the normal way says so) */
+        }
+        if (i == count)
+        {
+            for (i = 0; i < count; i++) ps4fs_take( ps4fs_get( objs, ids[i] ), tid );
+            ret = STATUS_WAIT_0;
+        }
+        else if (poll && !alertable) ret = STATUS_TIMEOUT;
+    }
+    else
+    {
+        for (i = 0; i < count; i++)
+        {
+            o = ps4fs_get( objs, ids[i] );
+            if (!ps4fs_can_take( o, tid )) continue;
+            if (o->dead) break;  /* (abandoned: the normal way says so) */
+            ps4fs_take( o, tid );
+            ret = STATUS_WAIT_0 + i;
+            break;
+        }
+        if (i == count && poll && !alertable) ret = STATUS_TIMEOUT;
+    }
+    if (ret != STATUS_NOT_IMPLEMENTED) fs.head->n_pe++;
+done:
+    fs_unlock();
+    return ret;
+}
+
+/* SetEvent, ResetEvent, ReleaseMutant, ReleaseSemaphore: STATUS_NOT_IMPLEMENTED: the normal way */
+enum fs_op { FS_SET, FS_RESET, FS_RELEASE_MUTEX, FS_RELEASE_SEM };
+
+static NTSTATUS fs_signal( HANDLE handle, enum fs_op op, ULONG count, LONG *prev )
+{
+    static const unsigned short want_type[] = { FS_EVENT, FS_EVENT, FS_MUTEX, FS_SEMAPHORE };
+    static const unsigned int want_access[] = { EVENT_MODIFY_STATE, EVENT_MODIFY_STATE, 0, SEMAPHORE_MODIFY_STATE };
+    unsigned int id, access, tid;
+    unsigned short type;
+    struct ps4fs_obj *o;
+    NTSTATUS ret = STATUS_NOT_IMPLEMENTED;
+    LONG before = 0;
+
+    if (!fs_on() || !(id = fs_lookup( handle, &type, &access ))) return STATUS_NOT_IMPLEMENTED;
+    if (type != want_type[op] || (access & want_access[op]) != want_access[op]) return STATUS_NOT_IMPLEMENTED;
+    if (op == FS_RELEASE_SEM && !count) return STATUS_NOT_IMPLEMENTED;
+    tid = HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
+
+    ps4fs_lock( fs.head, fs_me( tid ), fs.pid );
+    if (!(o = ps4fs_get( fs.objs, id )) || !fs_type_matches( type, o )) goto done;
+    switch (op)
+    {
+    case FS_SET:
+        before = o->a;
+        o->a = 1;
+        ps4fs_wake_waiters( fs.head, fs.objs, fs.waits, id );
+        ret = STATUS_SUCCESS;
+        break;
+    case FS_RESET:
+        before = o->a;
+        o->a = 0;
+        ret = STATUS_SUCCESS;
+        break;
+    case FS_RELEASE_MUTEX:
+        if (!o->a || o->b != tid)
+        {
+            ret = STATUS_MUTANT_NOT_OWNED;
+            break;
+        }
+        before = 1 - (LONG)o->a;
+        if (!--o->a)
+        {
+            o->b = 0;
+            ps4fs_wake_waiters( fs.head, fs.objs, fs.waits, id );
+        }
+        ret = STATUS_SUCCESS;
+        break;
+    case FS_RELEASE_SEM:
+        if (o->a + count < o->a || o->a + count > o->b) break;  /* (over its maximum: the normal way says so) */
+        before = o->a;
+        o->a += count;
+        ps4fs_wake_waiters( fs.head, fs.objs, fs.waits, id );
+        ret = STATUS_SUCCESS;
+        break;
+    }
+    if (ret != STATUS_NOT_IMPLEMENTED) fs.head->n_pe++;
+done:
+    fs_unlock();
+    if (!ret && prev) *prev = before;
+    return ret;
+}
+#endif /* __x86_64__ */
+
+
 
 static void put_object_type_info( OBJECT_TYPE_INFORMATION32 *info32, const OBJECT_TYPE_INFORMATION *info )
 {
@@ -1255,6 +1478,10 @@ NTSTATUS WINAPI wow64_NtReleaseMutant( UINT *args )
     HANDLE handle = get_handle( &args );
     LONG *prev_count = get_ptr( &args );
 
+#ifdef __x86_64__
+    NTSTATUS ret = fs_signal( handle, FS_RELEASE_MUTEX, 0, prev_count );
+    if (ret != STATUS_NOT_IMPLEMENTED) return ret;
+#endif
     return NtReleaseMutant( handle, prev_count );
 }
 
@@ -1268,6 +1495,10 @@ NTSTATUS WINAPI wow64_NtReleaseSemaphore( UINT *args )
     ULONG count = get_ulong( &args );
     ULONG *previous = get_ptr( &args );
 
+#ifdef __x86_64__
+    NTSTATUS ret = fs_signal( handle, FS_RELEASE_SEM, count, (LONG *)previous );
+    if (ret != STATUS_NOT_IMPLEMENTED) return ret;
+#endif
     return NtReleaseSemaphore( handle, count, previous );
 }
 
@@ -1355,6 +1586,10 @@ NTSTATUS WINAPI wow64_NtResetEvent( UINT *args )
     HANDLE handle = get_handle( &args );
     LONG *prev_state = get_ptr( &args );
 
+#ifdef __x86_64__
+    NTSTATUS ret = fs_signal( handle, FS_RESET, 0, prev_state );
+    if (ret != STATUS_NOT_IMPLEMENTED) return ret;
+#endif
     return NtResetEvent( handle, prev_state );
 }
 
@@ -1388,6 +1623,10 @@ NTSTATUS WINAPI wow64_NtSetEvent( UINT *args )
     HANDLE handle = get_handle( &args );
     LONG *prev_state = get_ptr( &args );
 
+#ifdef __x86_64__
+    NTSTATUS ret = fs_signal( handle, FS_SET, 0, prev_state );
+    if (ret != STATUS_NOT_IMPLEMENTED) return ret;
+#endif
     return NtSetEvent( handle, prev_state );
 }
 
@@ -1796,6 +2035,13 @@ NTSTATUS WINAPI wow64_NtWaitForMultipleObjects( UINT *args )
     DWORD i;
 
     for (i = 0; i < count && i < MAXIMUM_WAIT_OBJECTS; i++) handles[i] = LongToHandle( handles_ptr[i] );
+#ifdef __x86_64__
+    if (type == WaitAll || type == WaitAny)
+    {
+        NTSTATUS ret = fs_wait( count, handles, type == WaitAll, alertable, timeout );
+        if (ret != STATUS_NOT_IMPLEMENTED) return ret;
+    }
+#endif
     return NtWaitForMultipleObjects( count, handles, type, alertable, timeout );
 }
 
@@ -1809,6 +2055,10 @@ NTSTATUS WINAPI wow64_NtWaitForSingleObject( UINT *args )
     BOOLEAN alertable = get_ulong( &args );
     const LARGE_INTEGER *timeout = get_ptr( &args );
 
+#ifdef __x86_64__
+    NTSTATUS ret = fs_wait( 1, &handle, FALSE, alertable, timeout );
+    if (ret != STATUS_NOT_IMPLEMENTED) return ret;
+#endif
     return NtWaitForSingleObject( handle, alertable, timeout );
 }
 

@@ -1337,6 +1337,15 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
     UNIMPLEMENTED_INFO_CLASS(ProcessBreakOnTermination);
     UNIMPLEMENTED_INFO_CLASS(ProcessHandleTracing);
 
+#ifdef __PS4_WINE__
+    case 0x5034:  /* PS4FS_INFO_CLASS (include/wine/ps4_fastsync.h): for wow64.dll's 32-bit fast waits */
+        {
+            extern NTSTATUS ps4_fast_sync_info( void *buf, ULONG size );
+            if (handle != NtCurrentProcess()) return STATUS_INVALID_HANDLE;
+            return ps4_fast_sync_info( info, size );
+        }
+#endif
+
     case ProcessBasicInformation:
         {
             PROCESS_BASIC_INFORMATION pbi;

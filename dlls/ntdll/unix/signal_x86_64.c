@@ -2654,7 +2654,7 @@ static void fpe_handler( int signal, siginfo_t *siginfo, void *sigcontext )
  * Handler for SIGINT.
  */
 #ifdef __PS4_WINE__
-extern int ps4ns_defer_signal( int sig );
+extern int ps4ns_defer_signal( int sig, unsigned int wintid );
 #endif
 
 static void int_handler( int signal, siginfo_t *siginfo, void *sigcontext )
@@ -2666,7 +2666,7 @@ static void int_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 #endif
     ucontext = init_handler( sigcontext );
 #ifdef __PS4_WINE__
-    if (ps4ns_defer_signal( signal ))  /* (port/ps4_ntsync.c: the thread holds the fast waits' lock) */
+    if (ps4ns_defer_signal( signal, HandleToULong( get_current_teb()->ClientId.UniqueThread )))  /* (port/ps4_ntsync.c: the thread holds the fast waits' lock) */
     {
         leave_handler( ucontext );
         return;
@@ -2717,7 +2717,7 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 #endif
     ucontext = init_handler( sigcontext );
 #ifdef __PS4_WINE__
-    if (ps4ns_defer_signal( signal ))  /* (port/ps4_ntsync.c: the thread holds the fast waits' lock) */
+    if (ps4ns_defer_signal( signal, HandleToULong( get_current_teb()->ClientId.UniqueThread )))  /* (port/ps4_ntsync.c: the thread holds the fast waits' lock) */
     {
         leave_handler( ucontext );
         return;
@@ -2743,7 +2743,7 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 #endif
     ucontext = init_handler( sigcontext );
 #ifdef __PS4_WINE__
-    if (ps4ns_defer_signal( signal ))  /* (port/ps4_ntsync.c: the thread holds the fast waits' lock) */
+    if (ps4ns_defer_signal( signal, HandleToULong( get_current_teb()->ClientId.UniqueThread )))  /* (port/ps4_ntsync.c: the thread holds the fast waits' lock) */
     {
         leave_handler( ucontext );
         return;
