@@ -1079,6 +1079,48 @@ static int batch_record(struct batch *b, unsigned int code, const void *params)
         ret = (p = batch_params(params, sizeof(*p))) && batch_copy(&p->pData, size);
         break;
     }
+    /* v01.07: DXVK's per-draw calls on the PS4's driver (descriptor buffers), each one info structure that
+     * Wine's thunk converts: batched when nothing is chained to it (v01.06's log: 200,000 a 10 s each sent a
+     * batch of its own). The thunk converts the copy when the batch runs. */
+    case unix_vkCmdSetDescriptorBufferOffsets2EXT:
+    {
+        const struct vkCmdSetDescriptorBufferOffsets2EXT_params *in = params;
+        struct vkCmdSetDescriptorBufferOffsets2EXT_params *p;
+        VkSetDescriptorBufferOffsetsInfoEXT *info;
+
+        if (!in->pSetDescriptorBufferOffsetsInfo || in->pSetDescriptorBufferOffsetsInfo->pNext) { ret = -1; break; }
+        if (!(p = batch_params(params, sizeof(*p))) ||
+            !batch_copy((const void **)&p->pSetDescriptorBufferOffsetsInfo, sizeof(*info))) { ret = 0; break; }
+        info = (VkSetDescriptorBufferOffsetsInfoEXT *)p->pSetDescriptorBufferOffsetsInfo;
+        ret = batch_copy((const void **)&info->pBufferIndices, info->setCount * sizeof(*info->pBufferIndices)) &&
+              batch_copy((const void **)&info->pOffsets, info->setCount * sizeof(*info->pOffsets));
+        break;
+    }
+    case unix_vkCmdPushConstants2:
+    case unix_vkCmdPushConstants2KHR:
+    {
+        const struct vkCmdPushConstants2_params *in = params;
+        struct vkCmdPushConstants2_params *p;
+        VkPushConstantsInfo *info;
+
+        C_ASSERT(sizeof(struct vkCmdPushConstants2_params) == sizeof(struct vkCmdPushConstants2KHR_params));
+        if (!in->pPushConstantsInfo || in->pPushConstantsInfo->pNext) { ret = -1; break; }
+        if (!(p = batch_params(params, sizeof(*p))) ||
+            !batch_copy((const void **)&p->pPushConstantsInfo, sizeof(*info))) { ret = 0; break; }
+        info = (VkPushConstantsInfo *)p->pPushConstantsInfo;
+        ret = batch_copy(&info->pValues, info->size);
+        break;
+    }
+    case unix_vkCmdSetDepthBias2EXT:
+    {
+        const struct vkCmdSetDepthBias2EXT_params *in = params;
+        struct vkCmdSetDepthBias2EXT_params *p;
+
+        if (!in->pDepthBiasInfo || in->pDepthBiasInfo->pNext) { ret = -1; break; }
+        ret = (p = batch_params(params, sizeof(*p))) &&
+              batch_copy((const void **)&p->pDepthBiasInfo, sizeof(*p->pDepthBiasInfo));
+        break;
+    }
     default:
         ret = batch_record_generated(code, params);
         break;
