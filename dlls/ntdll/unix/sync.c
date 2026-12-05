@@ -412,6 +412,12 @@ static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_
     {
         args.timeout = ~(__u64)0;
     }
+#ifdef __PS4_WINE__
+    else if (timeout->QuadPart == 0)
+    {
+        args.pad = 1;  /* a poll: port/ps4_ntsync.c answers it without the clock (and the lock, if it can) */
+    }
+#endif
     else if (timeout->QuadPart <= 0)
     {
         clock_gettime( CLOCK_MONOTONIC, &now );
