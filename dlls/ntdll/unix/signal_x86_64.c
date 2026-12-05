@@ -2588,6 +2588,16 @@ static void fpe_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 
 #ifdef __PS4_WINE__
     if (ps4_foreign_signal( get_current_teb(), signal, siginfo, sigcontext )) return;
+    /* An x87 exception a program left pending (its own control word unmasks them: GTA IV) is raised by the
+     * next x87 wait, and the PS4's C library has an fwait after each lock's cmpxchg: a program's thread that
+     * entered Wine's Unix side (its exit after a crash, v00.99) faulted there and could not even end. Wine's
+     * Unix side does none of the program's x87 arithmetic: the pending state is cleared and the wait goes on. */
+    if (is_inside_syscall( RSP_sig((ucontext_t *)sigcontext) ) && FPU_sig((ucontext_t *)sigcontext))
+    {
+        XMM_SAVE_AREA32 *fx = FPU_sig((ucontext_t *)sigcontext);
+        fx->StatusWord &= ~0x80ff;
+        return;
+    }
 #endif
     ucontext = init_handler( sigcontext );
     EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)RIP_sig(ucontext) };
