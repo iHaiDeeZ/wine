@@ -1148,6 +1148,10 @@ static int remove_fd_from_cache( HANDLE handle )
 }
 
 
+#ifdef __PS4_WINE__
+extern void ps4fr_note_ask( HANDLE handle, void *caller );  /* (v01.18, file.c: the file read log) */
+#endif
+
 /***********************************************************************
  *           server_get_unix_fd
  *
@@ -1167,6 +1171,9 @@ int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *unix_fd,
 
     ret = get_cached_fd( handle, &fd, type, &access, options );
     if (ret != STATUS_INVALID_HANDLE) goto done;
+#ifdef __PS4_WINE__
+    ps4fr_note_ask( handle, __builtin_return_address( 0 ) );
+#endif
 
     server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
     ret = get_cached_fd( handle, &fd, type, &access, options );

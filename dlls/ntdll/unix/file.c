@@ -5998,6 +5998,170 @@ static unsigned int set_pending_write( HANDLE device )
 }
 
 
+#ifdef __PS4_WINE__
+/* (v01.18) Settings > Diagnostics > File read log (WINEPS4_FILE_READ_LOG=1). On the PS4 a file's Unix fd is
+ * never cached in the program (wineserver may close it for the app's file budget), so each ReadFile,
+ * SetFilePointer, GetFileSize... asks wineserver for it. Every 10 s: the handles this process asked for
+ * most, with the reads on them (bytes asked and got, reads at the end of the file, the file pointer and
+ * size at the last read) and the code that asked (server_get_unix_fd's callers, runtime addresses). */
+#define PS4FR_SLOTS 32
+struct ps4fr_slot
+{
+    HANDLE handle;
+    unsigned int asks, reads, eofs, fails, tid, last_status;
+    unsigned long long asked, got;
+    long long pos, size;
+    unsigned int last_len, last_got;
+    void *caller[3];
+    unsigned int caller_n[3];
+};
+static struct ps4fr_slot ps4fr[PS4FR_SLOTS];
+static pthread_mutex_t ps4fr_lock = PTHREAD_MUTEX_INITIALIZER;
+static int ps4fr_on = -1;
+static unsigned long long ps4fr_last;
+static int ps4fr_printing;
+
+static int ps4fr_enabled(void)
+{
+    if (ps4fr_on < 0)
+    {
+        const char *env = getenv( "WINEPS4_FILE_READ_LOG" );
+        ps4fr_on = env && *env && strcmp( env, "0" );
+    }
+    return ps4fr_on;
+}
+
+static unsigned long long ps4fr_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime( CLOCK_MONOTONIC, &ts );
+    return (unsigned long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static struct ps4fr_slot *ps4fr_find( HANDLE handle )  /* (ps4fr_lock held) */
+{
+    struct ps4fr_slot *s, *low = ps4fr;
+
+    for (s = ps4fr; s < ps4fr + PS4FR_SLOTS; s++)
+    {
+        if (s->handle == handle) return s;
+        if (s->asks + s->reads < low->asks + low->reads) low = s;
+    }
+    memset( low, 0, sizeof(*low) );
+    low->handle = handle;
+    low->pos = low->size = -1;
+    return low;
+}
+
+static int ps4fr_cmp( const void *a, const void *b )
+{
+    const struct ps4fr_slot *x = a, *y = b;
+    unsigned int nx = x->asks + x->reads, ny = y->asks + y->reads;
+    return nx < ny ? 1 : nx > ny ? -1 : 0;
+}
+
+static void ps4fr_maybe_print(void)
+{
+    static struct ps4fr_slot copy[PS4FR_SLOTS];
+    unsigned long long now = ps4fr_now_ms();
+    int i, n = 0;
+
+    if (now - ps4fr_last < 10000) return;
+    pthread_mutex_lock( &ps4fr_lock );
+    if (ps4fr_printing || now - ps4fr_last < 10000)
+    {
+        pthread_mutex_unlock( &ps4fr_lock );
+        return;
+    }
+    ps4fr_printing = 1;
+    if (!ps4fr_last)  /* (the first window starts now) */
+    {
+        ps4fr_last = now;
+        ps4fr_printing = 0;
+        pthread_mutex_unlock( &ps4fr_lock );
+        return;
+    }
+    ps4fr_last = now;
+    memcpy( copy, ps4fr, sizeof(copy) );
+    for (i = 0; i < PS4FR_SLOTS; i++)  /* the next window counts afresh (handles kept) */
+    {
+        ps4fr[i].asks = ps4fr[i].reads = ps4fr[i].eofs = ps4fr[i].fails = 0;
+        ps4fr[i].asked = ps4fr[i].got = 0;
+        memset( ps4fr[i].caller_n, 0, sizeof(ps4fr[i].caller_n) );
+    }
+    pthread_mutex_unlock( &ps4fr_lock );
+
+    qsort( copy, PS4FR_SLOTS, sizeof(copy[0]), ps4fr_cmp );
+    for (i = 0; i < PS4FR_SLOTS && n < 6; i++)
+    {
+        struct ps4fr_slot *s = &copy[i];
+        char *name = NULL;
+
+        if (!s->asks && !s->reads) break;
+        if (!n++) MESSAGE( "wineps4: file reads (process %d), the last 10 s, the handles asked for most "
+                           "(NtReadFile at %p, NtSetInformationFile at %p, NtQueryInformationFile at %p):\n",
+                           (int)getpid(), NtReadFile, NtSetInformationFile, NtQueryInformationFile );
+        if (server_get_unix_name( s->handle, &name )) name = NULL;
+        MESSAGE( "wineps4:   handle %p (thread %04x): its fd asked for %u times; %u reads, %llu bytes asked, "
+                 "%llu got, %u at the end of the file, %u failed; the last read %u bytes at %lld of %lld, got %u "
+                 "(status %#x); asked from %p %u, %p %u, %p %u: %s\n",
+                 s->handle, s->tid, s->asks, s->reads, s->asked, s->got, s->eofs, s->fails, s->last_len,
+                 s->pos, s->size, s->last_got, s->last_status, s->caller[0], s->caller_n[0], s->caller[1],
+                 s->caller_n[1], s->caller[2], s->caller_n[2], name ? name : "(no name)" );
+        free( name );
+    }
+    pthread_mutex_lock( &ps4fr_lock );
+    ps4fr_printing = 0;
+    pthread_mutex_unlock( &ps4fr_lock );
+}
+
+/* server_get_unix_fd (server.c) asks wineserver for this handle's fd */
+void ps4fr_note_ask( HANDLE handle, void *caller )
+{
+    struct ps4fr_slot *s;
+    int i, low = 0;
+
+    if (!ps4fr_enabled()) return;
+    pthread_mutex_lock( &ps4fr_lock );
+    s = ps4fr_find( handle );
+    s->asks++;
+    s->tid = HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
+    for (i = 0; i < 3; i++)
+    {
+        if (s->caller[i] == caller) break;
+        if (s->caller_n[i] < s->caller_n[low]) low = i;
+    }
+    if (i == 3)
+    {
+        i = low;
+        s->caller[i] = caller;
+        s->caller_n[i] = 0;
+    }
+    s->caller_n[i]++;
+    pthread_mutex_unlock( &ps4fr_lock );
+    ps4fr_maybe_print();
+}
+
+static void ps4fr_note_read( HANDLE handle, ULONG length, UINT total, unsigned int status, long long pos, long long size )
+{
+    struct ps4fr_slot *s;
+
+    pthread_mutex_lock( &ps4fr_lock );
+    s = ps4fr_find( handle );
+    s->reads++;
+    s->asked += length;
+    s->got += total;
+    if (status == STATUS_END_OF_FILE || (!total && length && (status == STATUS_SUCCESS || status == STATUS_PENDING))) s->eofs++;
+    else if (status && status != STATUS_PENDING) s->fails++;
+    s->last_len = length;
+    s->last_got = total;
+    s->last_status = status;
+    s->pos = pos;
+    s->size = size;
+    pthread_mutex_unlock( &ps4fr_lock );
+}
+#endif /* __PS4_WINE__ */
+
 /******************************************************************************
  *              NtReadFile   (NTDLL.@)
  */
@@ -6014,6 +6178,10 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
     enum server_fd_type type;
     ULONG_PTR cvalue = apc ? 0 : (ULONG_PTR)apc_user;
     BOOL send_completion = FALSE, async_read, timeout_init_done = FALSE;
+#ifdef __PS4_WINE__
+    long long ps4_pos = -1, ps4_size = -1;
+    int ps4_note = 0;
+#endif
 
     TRACE( "(%p,%p,%p,%p,%p,%p,0x%08x,%p,%p)\n",
            handle, event, apc, apc_user, io, buffer, length, offset, key );
@@ -6022,6 +6190,17 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
 
     status = server_get_unix_fd( handle, FILE_READ_DATA, &unix_handle, &needs_close, &type, &options );
     if (status && status != STATUS_BAD_DEVICE_TYPE) return status;
+#ifdef __PS4_WINE__
+    if (!status && type == FD_TYPE_FILE && ps4fr_enabled())  /* (v01.18) the file read log */
+    {
+        struct stat st;
+
+        ps4_note = 1;
+        ps4_pos = (offset && offset->QuadPart != FILE_USE_FILE_POINTER_POSITION)
+                  ? offset->QuadPart : (long long)lseek( unix_handle, 0, SEEK_CUR );
+        if (!fstat( unix_handle, &st )) ps4_size = st.st_size;
+    }
+#endif
 
     if (!virtual_check_buffer_for_write( buffer, length )) return STATUS_ACCESS_VIOLATION;
 
@@ -6197,6 +6376,9 @@ err:
 
     if (send_completion && async_read)
         add_completion( handle, cvalue, status, total, ret_status == STATUS_PENDING );
+#ifdef __PS4_WINE__
+    if (ps4_note) ps4fr_note_read( handle, length, total, status, ps4_pos, ps4_size );
+#endif
     return ret_status;
 }
 
