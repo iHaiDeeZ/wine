@@ -292,12 +292,116 @@ static void send_reply( union generic_reply *reply )
 #ifdef __PS4_WINE__
 extern unsigned int ps4_request_seq;
 extern volatile int ps4_server_where, ps4_server_req, ps4_server_req_pid;  /* (fd.c) */
+extern const char *ps4_request_name( int req );  /* (trace.c) */
+
+/* WinePS4: Settings > Diagnostics > Server request profile (WINEPS4_SERVER_PROFILE=1). Every 10 s in
+ * wine.log: how many requests wineserver handled, how much of a core handling them took, the requests
+ * that took the most of it, how many waits (select) had to wait, and which processes asked. Timed with
+ * the TSC (no system call), its rate taken from the clock at each report. */
+#include <time.h>
+static int ps4_prof_on = -1;
+static unsigned long long ps4_prof_ticks[REQ_NB_REQUESTS];
+static unsigned int ps4_prof_count[REQ_NB_REQUESTS];
+static unsigned int ps4_prof_select_pending, ps4_prof_n;
+static unsigned long long ps4_prof_start_tsc;
+static struct timespec ps4_prof_start;
+static struct { int pid; unsigned int count; } ps4_prof_procs[16];
+
+static void ps4_prof_reset(void)
+{
+    memset( ps4_prof_ticks, 0, sizeof(ps4_prof_ticks) );
+    memset( ps4_prof_count, 0, sizeof(ps4_prof_count) );
+    memset( ps4_prof_procs, 0, sizeof(ps4_prof_procs) );
+    ps4_prof_select_pending = 0;
+    clock_gettime( CLOCK_MONOTONIC, &ps4_prof_start );
+    ps4_prof_start_tsc = __builtin_ia32_rdtsc();
+}
+
+static void ps4_prof_report( const struct timespec *now )
+{
+    double secs = (now->tv_sec - ps4_prof_start.tv_sec) + (now->tv_nsec - ps4_prof_start.tv_nsec) / 1e9;
+    unsigned long long tsc = __builtin_ia32_rdtsc(), total_ticks = 0;
+    double ns_per_tick = secs * 1e9 / (double)(tsc - ps4_prof_start_tsc);
+    unsigned int total = 0, i, k, shown[12];
+    char line[2048];
+    int len;
+
+    for (i = 0; i < REQ_NB_REQUESTS; i++) { total_ticks += ps4_prof_ticks[i]; total += ps4_prof_count[i]; }
+    len = snprintf( line, sizeof(line), "wineps4: wineserver, the last %.0f s: %u requests (%.0f/s), "
+                    "handling them took %.0f%% of a core; the most time:", secs, total, total / secs,
+                    total_ticks * ns_per_tick / (secs * 1e7) );
+    for (k = 0; k < 12; k++)
+    {
+        int best = -1;
+        for (i = 0; i < REQ_NB_REQUESTS; i++)
+        {
+            unsigned int j;
+            for (j = 0; j < k && shown[j] != i; j++) ;
+            if (j < k || !ps4_prof_count[i]) continue;
+            if (best < 0 || ps4_prof_ticks[i] > ps4_prof_ticks[best]) best = i;
+        }
+        if (best < 0) break;
+        shown[k] = best;
+        if (len < (int)sizeof(line) - 1)
+            len += snprintf( line + len, sizeof(line) - len, " %s %u (%.1f us each, %.0f%%)",
+                             ps4_request_name( best ), ps4_prof_count[best],
+                             ps4_prof_ticks[best] * ns_per_tick / 1000 / ps4_prof_count[best],
+                             total_ticks ? 100.0 * ps4_prof_ticks[best] / total_ticks : 0 );
+    }
+    fprintf( stderr, "%s\n", line );
+    len = snprintf( line, sizeof(line), "wineps4: wineserver: %u of %u waits (select) had to wait; requests by process:",
+                    ps4_prof_select_pending, ps4_prof_count[REQ_select] );
+    for (i = 0; i < 16 && ps4_prof_procs[i].count; i++)
+        if (len < (int)sizeof(line) - 1)
+            len += snprintf( line + len, sizeof(line) - len, " pid %d %u", ps4_prof_procs[i].pid,
+                             ps4_prof_procs[i].count );
+    fprintf( stderr, "%s\n", line );
+    ps4_prof_reset();
+}
+
+static void ps4_prof_note( enum request req, int pid, unsigned long long ticks, unsigned int error )
+{
+    unsigned int i;
+
+    if (req >= REQ_NB_REQUESTS) return;
+    ps4_prof_ticks[req] += ticks;
+    ps4_prof_count[req]++;
+    if (req == REQ_select && error == STATUS_PENDING) ps4_prof_select_pending++;
+    for (i = 0; i < 16; i++)
+    {
+        if (ps4_prof_procs[i].pid == pid || !ps4_prof_procs[i].count)
+        {
+            ps4_prof_procs[i].pid = pid;
+            ps4_prof_procs[i].count++;
+            break;
+        }
+    }
+    if (!(++ps4_prof_n & 255))
+    {
+        struct timespec now;
+        clock_gettime( CLOCK_MONOTONIC, &now );
+        if (now.tv_sec - ps4_prof_start.tv_sec >= 10) ps4_prof_report( &now );
+    }
+}
 #endif
 
 static void call_req_handler( struct thread *thread )
 {
     union generic_reply reply;
     enum request req = thread->req.request_header.req;
+#ifdef __PS4_WINE__
+    unsigned long long prof_t0 = 0;
+    unsigned int prof_error = 0;
+    int prof_pid = thread->process ? thread->process->unix_pid : 0;
+
+    if (ps4_prof_on < 0)
+    {
+        const char *s = getenv( "WINEPS4_SERVER_PROFILE" );
+        ps4_prof_on = s && s[0] == '1';
+        if (ps4_prof_on) ps4_prof_reset();
+    }
+    if (ps4_prof_on) prof_t0 = __builtin_ia32_rdtsc();
+#endif
 
 #ifdef __PS4_WINE__
     ps4_request_seq++;
@@ -317,6 +421,9 @@ static void call_req_handler( struct thread *thread )
         req_handlers[req]( &current->req, &reply );
     else
         set_error( STATUS_NOT_IMPLEMENTED );
+#ifdef __PS4_WINE__
+    if (current) prof_error = current->error;
+#endif
 
     if (current)
     {
@@ -336,6 +443,7 @@ static void call_req_handler( struct thread *thread )
     current = NULL;
 #ifdef __PS4_WINE__
     ps4_server_where = 2;  /* (back in the request pipe's event) */
+    if (ps4_prof_on) ps4_prof_note( req, prof_pid, __builtin_ia32_rdtsc() - prof_t0, prof_error );
 #endif
 }
 
