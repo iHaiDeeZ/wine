@@ -483,6 +483,31 @@ void version_init(void)
 
     current_version = &VersionData[WIN10];
 
+    /* WinePS4 (v01.23): the Windows version a program's Library profile gives it (WINEPS4_WINVER: win7,
+     * win81, win10, winxp...; programs it starts have it too), before the registry's AppDefaults */
+    {
+        UNICODE_STRING env = RTL_CONSTANT_STRING( L"WINEPS4_WINVER" ), value;
+        WCHAR name[16];
+        DWORD i;
+
+        value.Buffer = name;
+        value.Length = 0;
+        value.MaximumLength = sizeof(name) - sizeof(WCHAR);
+        if (!RtlQueryEnvironmentVariable_U( NULL, &env, &value ) && value.Length)
+        {
+            name[value.Length / sizeof(WCHAR)] = 0;
+            for (i = 0; i < ARRAY_SIZE(version_names); i++)
+            {
+                if (wcsicmp( version_names[i].name, name )) continue;
+                current_version = &VersionData[version_names[i].ver];
+                got_win_ver = TRUE;
+                break;
+            }
+            if (!got_win_ver) ERR( "Invalid Windows version %s in WINEPS4_WINVER.\n", debugstr_w(name) );
+            else goto done;
+        }
+    }
+
     RtlOpenCurrentUser( KEY_ALL_ACCESS, &root );
     InitializeObjectAttributes( &attr, &nameW, OBJ_CASE_INSENSITIVE, root, NULL );
     RtlInitUnicodeString( &nameW, L"Software\\Wine" );

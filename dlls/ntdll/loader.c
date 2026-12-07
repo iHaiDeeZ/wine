@@ -3249,6 +3249,40 @@ done:
 }
 
 /***********************************************************************
+ *	steam_api_redirect
+ *
+ * WinePS4 (v01.23): the Library's "Start without Steam" runs a Steam game with WINEPS4_STEAM_API_DIR,
+ * a folder holding gbe_fork's steam_api.dll and steam_api64.dll and their steam_settings. The game's own
+ * steam_api (by name, or by a path into its folder) is loaded from there instead, so the game's folder
+ * stays as Steam installed it. The full name to load, or NULL (freed by the caller).
+ */
+static WCHAR *steam_api_redirect( const WCHAR *libname )
+{
+    static const WCHAR *const names[] = { L"steam_api.dll", L"steam_api64.dll" };
+    UNICODE_STRING env = RTL_CONSTANT_STRING( L"WINEPS4_STEAM_API_DIR" ), value;
+    const WCHAR *base = libname, *p;
+    WCHAR folder[MAX_PATH], *full;
+    unsigned int i;
+    SIZE_T len;
+
+    for (p = libname; *p; p++) if (*p == '\\' || *p == '/') base = p + 1;
+    for (i = 0; i < ARRAY_SIZE(names); i++) if (!wcsicmp( base, names[i] )) break;
+    if (i == ARRAY_SIZE(names)) return NULL;
+    value.Buffer = folder;
+    value.Length = 0;
+    value.MaximumLength = sizeof(folder) - sizeof(WCHAR);
+    if (RtlQueryEnvironmentVariable_U( NULL, &env, &value ) || !value.Length) return NULL;
+    len = value.Length / sizeof(WCHAR);
+    if (!(full = RtlAllocateHeap( GetProcessHeap(), 0, (len + 2 + wcslen( names[i] )) * sizeof(WCHAR) ))) return NULL;
+    memcpy( full, folder, len * sizeof(WCHAR) );
+    if (full[len - 1] != '\\') full[len++] = '\\';
+    wcscpy( full + len, names[i] );
+    MESSAGE( "wineps4: %s from %s (Start without Steam)\n", debugstr_w(names[i]), debugstr_w(full) );
+    return full;
+}
+
+
+/***********************************************************************
  *	find_dll_file
  *
  * Find the file (or already loaded module) for a given dll name.
@@ -3264,6 +3298,8 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
     *pwm = NULL;
     *redirected = FALSE;
     nt_name->Buffer = NULL;
+
+    if ((fullname = steam_api_redirect( libname ))) libname = fullname;  /* (WinePS4: a full path) */
 
     if (!contains_path( libname ))
     {
