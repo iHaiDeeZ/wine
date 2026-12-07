@@ -292,8 +292,17 @@ static HRESULT renderer_cleanup_stream(struct strmbase_filter *iface)
 static HRESULT renderer_wait_state(struct strmbase_filter *iface, DWORD timeout)
 {
     struct strmbase_renderer *filter = impl_from_strmbase_filter(iface);
+    DWORD ret;
 
-    if (WaitForSingleObject(filter->state_event, timeout) == WAIT_TIMEOUT)
+    /* GetState() calls this with the filter lock held. Wait without it: the
+     * streaming thread may need it to finish pausing (a decoder asking the
+     * sink pin about its connection before the first sample), and a caller
+     * polling GetState() with a timeout would otherwise hold it nearly all
+     * the time, so a slow-to-wake streaming thread never gets it. */
+    LeaveCriticalSection(&filter->filter.filter_cs);
+    ret = WaitForSingleObject(filter->state_event, timeout);
+    EnterCriticalSection(&filter->filter.filter_cs);
+    if (ret == WAIT_TIMEOUT)
         return VFW_S_STATE_INTERMEDIATE;
     return S_OK;
 }

@@ -1220,8 +1220,7 @@ static void register_builtin( const struct builtin_class_descr *descr )
 
 static void register_builtins(void)
 {
-    ULONG ret_len, i;
-    void *ret_ptr;
+    ULONG i;
 
     /* 64-bit Windows use sizeof(UINT64) for all processes, while 32-bit Windows use 6 for extra
      * bytes size. Civilization II depends on the size being 6, so we use that even in wow64. */
@@ -1236,16 +1235,31 @@ static void register_builtins(void)
 
     for (i = 0; i < ARRAYSIZE(builtin_classes); i++) register_builtin( &builtin_classes[i] );
     register_builtin( &edit_class );
-    KeUserModeCallback( NtUserInitBuiltinClasses, NULL, 0, &ret_ptr, &ret_len );
 }
 
 /***********************************************************************
  *           register_builtin_classes
+ *
+ * Loading the classes' cursors and user32's part (it loads uxtheme.dll)
+ * take the loader lock, so no thread waits here for another one: a thread
+ * that held the loader lock (in a DllMain) while another one held a once
+ * here and waited for the loader lock would never return. Each thread
+ * registers the classes still missing (one another thread registered first
+ * just fails), and the first one runs user32's part. (prospero-win 0981)
  */
 void register_builtin_classes(void)
 {
-    static pthread_once_t init_once = PTHREAD_ONCE_INIT;
-    pthread_once( &init_once, register_builtins );
+    static LONG registered, user32_init;
+    ULONG ret_len, error;
+    void *ret_ptr;
+
+    if (ReadAcquire( &registered )) return;
+    error = RtlGetLastWin32Error();  /* a class another thread registered first fails here */
+    register_builtins();
+    WriteRelease( &registered, 1 );
+    RtlSetLastWin32Error( error );
+    if (!InterlockedExchange( &user32_init, 1 ))
+        KeUserModeCallback( NtUserInitBuiltinClasses, NULL, 0, &ret_ptr, &ret_len );
 }
 
 /***********************************************************************

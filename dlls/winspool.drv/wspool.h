@@ -64,7 +64,11 @@ struct get_ppd_params
     const WCHAR *ppd;
 };
 
-#define UNIX_CALL( func, params ) WINE_UNIX_CALL( unix_ ## func, params )
+/* The Windows module remains usable without its optional Unix printer
+ * backend. Return an ordinary failure instead of dispatching through a
+ * zero Unix-call handle, so the existing printer/PPD fallbacks can run. */
+#define UNIX_CALL( func, params ) \
+    (__wine_unixlib_handle ? WINE_UNIX_CALL( unix_ ## func, params ) : (NTSTATUS)STATUS_DLL_NOT_FOUND)
 
 enum cups_funcs
 {

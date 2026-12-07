@@ -32,9 +32,37 @@
 #include "ntuser_private.h"
 #include "ntuser.h"
 #include "wine/unixlib.h"
+#include "wine/asm.h"
 #include "win32syscalls.h"
 
 ULONG_PTR zero_bits = 0;
+
+#if defined(__x86_64__) && defined(__clang__)
+
+/* Clang assumes that parameters narrower than 32 bits arrive extended by the
+ * caller; the Windows ABI leaves the bits above them undefined. */
+
+#define WRAP_FUNC(name,code) \
+    extern NTSTATUS wrap_##name(void); \
+    __ASM_GLOBAL_FUNC( wrap_##name, code "jmp " __ASM_NAME(#name) )
+
+WRAP_FUNC( NtGdiDoPalette, "movzwl %si,%esi\n\tmovzwl %dx,%edx\n\t" ) /* WORD, WORD */
+WRAP_FUNC( NtUserSelectPalette, "movzwl %dx,%edx\n\t" ) /* WORD */
+WRAP_FUNC( NtUserSetClassWord, "movzwl %dx,%edx\n\t" ) /* WORD */
+WRAP_FUNC( NtUserSetLayeredWindowAttributes, "movzbl %dl,%edx\n\t" ) /* BYTE */
+WRAP_FUNC( NtUserSetWindowWord, "movzwl %dx,%edx\n\t" ) /* WORD */
+WRAP_FUNC( NtUserVkKeyScanEx, "movzwl %di,%edi\n\t" ) /* WCHAR */
+
+#define NtGdiDoPalette wrap_NtGdiDoPalette
+#define NtUserSelectPalette wrap_NtUserSelectPalette
+#define NtUserSetClassWord wrap_NtUserSetClassWord
+#define NtUserSetLayeredWindowAttributes wrap_NtUserSetLayeredWindowAttributes
+#define NtUserSetWindowWord wrap_NtUserSetWindowWord
+#define NtUserVkKeyScanEx wrap_NtUserVkKeyScanEx
+
+#undef WRAP_FUNC
+
+#endif  /* __x86_64__ && __clang__ */
 
 static void stub_syscall( const char *name )
 {

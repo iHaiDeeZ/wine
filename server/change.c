@@ -21,6 +21,16 @@
 
 #include "config.h"
 
+/* Changes found by listing watched directories (see poll_tick): always on the
+ * console, which has no inotify; -DPS5_POLL_CHANGES uses them elsewhere too,
+ * in place of inotify, so the console's code can be tested on a PC. */
+#if defined(__PS4_WINE__) && !defined(PS5_POLL_CHANGES)
+#define PS5_POLL_CHANGES
+#endif
+#ifdef PS5_POLL_CHANGES
+#undef HAVE_SYS_INOTIFY_H
+#endif
+
 #include <assert.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -72,6 +82,10 @@ static void free_inode( struct inode *inode );
 
 static struct fd *inotify_fd;
 
+#ifdef PS5_POLL_CHANGES
+struct poll_watch;
+#endif
+
 struct change_record {
     struct list entry;
     unsigned int cookie;
@@ -94,7 +108,14 @@ struct dir
     struct inode  *inode;    /* inode of the associated directory */
     struct process *client_process;  /* client process that has a cache for this directory */
     int             client_entry;    /* entry in client process cache */
+#ifdef PS5_POLL_CHANGES
+    struct poll_watch *poll; /* notifications by polling, where there is no inotify */
+#endif
 };
+
+#ifdef PS5_POLL_CHANGES
+static void poll_watch_free( struct dir *dir );
+#endif
 
 static struct fd *dir_get_fd( struct object *obj );
 static struct security_descriptor *dir_get_sd( struct object *obj );
@@ -433,6 +454,10 @@ static void dir_destroy( struct object *obj )
 
     if (dir->filter)
         remove_change( dir );
+
+#ifdef PS5_POLL_CHANGES
+    poll_watch_free( dir );
+#endif
 
     if (dir->inode)
     {
@@ -1118,10 +1143,373 @@ static int init_inotify( void )
     return 0;
 }
 
+#ifdef PS5_POLL_CHANGES
+/* The console has no inotify, no dnotify and no kqueue. A directory that is watched is polled: its entries
+ * (and those below it, when the whole subtree is watched) are listed with their identity, size and times,
+ * the list is compared with the last one, and what differs is reported the way inotify would: a name that
+ * appeared or went, a name that went and another with the same file identity that came (a rename), a file
+ * whose size or times changed. Names in a changed file's directory that do not themselves change are not
+ * reported, as on Windows. A watch that takes long to list is polled less often. */
+
+#define POLL_TICKS_PER_SEC  10000000
+#define POLL_MIN_INTERVAL   (POLL_TICKS_PER_SEC / 40)
+#define POLL_MAX_INTERVAL   (2 * POLL_TICKS_PER_SEC)
+#define POLL_MAX_ITEMS      200000
+#define POLL_MAX_DEPTH      32
+
+/* Every watch is listed by one timer, in turn, instead of each by its own: a
+ * tick every POLL_MIN_INTERVAL lists the watches that are due, in the order
+ * they were last listed, until it has spent its budget (WINE_PS5_POLL_BUDGET_US,
+ * 1 ms by default), and those left wait for the next tick. Java's watch service
+ * keeps a watch on each folder it is given, and Project Zomboid gives it the
+ * 1704 folders of its media tree: listed every 25 ms each, they would take
+ * the server's thread. With the budget, many watches are each listed less
+ * often instead, and a change takes longer to be reported. */
+#define POLL_TICK_BUDGET_US 1000
+
+struct poll_item
+{
+    char   *path;        /* relative to the watched directory, '/' separated */
+    dev_t   dev;
+    ino_t   ino;
+    mode_t  mode;
+    off_t   size;
+    time_t  mtime;
+    long    mtime_nsec;
+};
+
+struct poll_watch
+{
+    struct list          entry;     /* entry in poll_watches, least recently listed first */
+    struct dir          *dir;       /* the directory watched */
+    struct poll_item    *items;     /* its last listing, sorted by path */
+    unsigned int         count;
+    unsigned int         listed;    /* has a listing to compare the next one with */
+    timeout_t            interval;  /* time between two listings */
+    timeout_t            due;       /* when it is next to be listed */
+    unsigned int         cookie;
+};
+
+static struct list poll_watches = LIST_INIT( poll_watches );
+static struct timeout_user *poll_timer;
+
+static void poll_free_items( struct poll_item *items, unsigned int count )
+{
+    unsigned int i;
+    for (i = 0; i < count; i++) free( items[i].path );
+    free( items );
+}
+
+static int poll_add_item( struct poll_item **items, unsigned int *count, unsigned int *size,
+                          const char *path, const struct stat *st )
+{
+    struct poll_item *item;
+
+    if (*count >= POLL_MAX_ITEMS) return 0;
+    if (*count == *size)
+    {
+        unsigned int new_size = *size ? *size * 2 : 64;
+        struct poll_item *new_items = realloc( *items, new_size * sizeof(**items) );
+        if (!new_items) return 0;
+        *items = new_items;
+        *size = new_size;
+    }
+    item = &(*items)[*count];
+    if (!(item->path = strdup( path ))) return 0;
+    item->dev = st->st_dev;
+    item->ino = st->st_ino;
+    item->mode = st->st_mode;
+    item->size = st->st_size;
+    item->mtime = st->st_mtime;
+#ifdef __APPLE__
+    item->mtime_nsec = st->st_mtimespec.tv_nsec;
+#else
+    item->mtime_nsec = st->st_mtim.tv_nsec;
+#endif
+    (*count)++;
+    return 1;
+}
+
+/* -1 when a directory could not be listed for want of a descriptor or of
+ * memory: the listing is then incomplete, and comparing it would report
+ * every entry missing from it as removed */
+static int poll_scan( const char *base, const char *rel, int subtree, int depth,
+                      struct poll_item **items, unsigned int *count, unsigned int *size )
+{
+    DIR *dp;
+    struct dirent *entry;
+    char *path;
+    size_t len = strlen( base ) + strlen( rel ) + 2;
+    int ret = 0;
+
+    if (!(path = malloc( len + 1 ))) return -1;
+    snprintf( path, len + 1, "%s%s%s", base, rel[0] ? "/" : "", rel );
+    if (!(dp = opendir( path )))
+    {
+        ret = errno == EMFILE || errno == ENFILE || errno == ENOMEM ? -1 : 0;
+        free( path );
+        return ret;
+    }
+    while (!ret && (entry = readdir( dp )))
+    {
+        char *child, *full;
+        struct stat st;
+        size_t child_len;
+
+        if (!strcmp( entry->d_name, "." ) || !strcmp( entry->d_name, ".." )) continue;
+        child_len = strlen( rel ) + strlen( entry->d_name ) + 2;
+        if (!(child = malloc( child_len + 1 ))) { ret = -1; break; }
+        snprintf( child, child_len + 1, "%s%s%s", rel, rel[0] ? "/" : "", entry->d_name );
+        if (!(full = malloc( strlen( base ) + child_len + 2 ))) { free( child ); ret = -1; break; }
+        sprintf( full, "%s/%s", base, child );
+        if (!lstat( full, &st ) && poll_add_item( items, count, size, child, &st ) &&
+            subtree && S_ISDIR(st.st_mode) && depth < POLL_MAX_DEPTH)
+            ret = poll_scan( base, child, subtree, depth + 1, items, count, size );
+        free( full );
+        free( child );
+    }
+    closedir( dp );
+    free( path );
+    return ret;
+}
+
+static int poll_compare( const void *a, const void *b )
+{
+    return strcmp( ((const struct poll_item *)a)->path, ((const struct poll_item *)b)->path );
+}
+
+static void poll_report( struct dir *dir, unsigned int action, unsigned int cookie, const char *relpath )
+{
+    struct change_record *record;
+
+    if (dir->want_data)
+    {
+        size_t len = strlen( relpath );
+        if (!(record = malloc( offsetof(struct change_record, event.name[len]) ))) return;
+        record->cookie = cookie;
+        record->event.action = action;
+        memcpy( record->event.name, relpath, len );
+        record->event.len = len;
+        list_add_tail( &dir->change_records, &record->entry );
+    }
+    fd_async_wake_up( dir->fd, ASYNC_TYPE_WAIT, STATUS_ALERTED );
+}
+
+static unsigned int poll_name_filter( const struct poll_item *item )
+{
+    return S_ISDIR(item->mode) ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME;
+}
+
+/* what changed from the old list to the new one, both sorted by name */
+static void poll_compare_lists( struct dir *dir, const struct poll_item *old, unsigned int old_count,
+                                const struct poll_item *new, unsigned int new_count )
+{
+    struct poll_watch *watch = dir->poll;
+    unsigned char *old_gone = calloc( old_count + 1, 1 ), *new_added = calloc( new_count + 1, 1 );
+    unsigned int i = 0, j = 0, a, b;
+
+    if (!old_gone || !new_added) goto done;
+    while (i < old_count || j < new_count)
+    {
+        int cmp = i == old_count ? 1 : j == new_count ? -1 : strcmp( old[i].path, new[j].path );
+        if (cmp < 0) old_gone[i++] = 1;
+        else if (cmp > 0) new_added[j++] = 1;
+        else
+        {
+            const struct poll_item *was = &old[i], *is = &new[j];
+            if (was->dev != is->dev || was->ino != is->ino)
+            {
+                /* another file under the same name: it was replaced */
+                old_gone[i] = 1;
+                new_added[j] = 1;
+            }
+            else if (!S_ISDIR(is->mode) &&
+                     (was->size != is->size || was->mtime != is->mtime || was->mtime_nsec != is->mtime_nsec))
+            {
+                unsigned int wanted = FILE_NOTIFY_CHANGE_LAST_WRITE;
+                if (was->size != is->size) wanted |= FILE_NOTIFY_CHANGE_SIZE;
+                if (dir->filter & wanted) poll_report( dir, FILE_ACTION_MODIFIED, 0, is->path );
+            }
+            else if (was->mode != is->mode && (dir->filter & FILE_NOTIFY_CHANGE_ATTRIBUTES))
+                poll_report( dir, FILE_ACTION_MODIFIED, 0, is->path );
+            i++;
+            j++;
+        }
+    }
+    /* a name that went and another that came with the same file identity: a rename */
+    for (a = 0; a < old_count; a++)
+    {
+        if (!old_gone[a]) continue;
+        for (b = 0; b < new_count; b++)
+        {
+            if (!new_added[b] || old[a].dev != new[b].dev || old[a].ino != new[b].ino) continue;
+            if (dir->filter & poll_name_filter( &new[b] ))
+            {
+                unsigned int cookie = ++watch->cookie;
+                poll_report( dir, FILE_ACTION_RENAMED_OLD_NAME, cookie, old[a].path );
+                poll_report( dir, FILE_ACTION_RENAMED_NEW_NAME, cookie, new[b].path );
+            }
+            old_gone[a] = 0;
+            new_added[b] = 0;
+            break;
+        }
+    }
+    for (a = 0; a < old_count; a++)
+        if (old_gone[a] && (dir->filter & poll_name_filter( &old[a] )))
+            poll_report( dir, FILE_ACTION_REMOVED, 0, old[a].path );
+    for (b = 0; b < new_count; b++)
+        if (new_added[b] && (dir->filter & poll_name_filter( &new[b] )))
+            poll_report( dir, FILE_ACTION_ADDED, 0, new[b].path );
+done:
+    free( old_gone );
+    free( new_added );
+}
+
+/* the directory's entries, sorted by path; -1 when they could not all be listed */
+static int poll_list( struct dir *dir, struct poll_item **items, unsigned int *count )
+{
+    const char *base = get_fd_unix_name( dir->fd );
+    unsigned int size = 0;
+
+    *items = NULL;
+    *count = 0;
+    if (!base || poll_scan( base, "", dir->subtree, 0, items, count, &size ) == -1)
+    {
+        poll_free_items( *items, *count );
+        *items = NULL;
+        *count = 0;
+        return -1;
+    }
+    if (*items) qsort( *items, *count, sizeof(**items), poll_compare );
+    return 0;
+}
+
+static long long poll_elapsed_us( const struct timespec *since )
+{
+    struct timespec now;
+
+    clock_gettime( CLOCK_MONOTONIC, &now );
+    return ((long long)(now.tv_sec - since->tv_sec) * 1000000000 + (now.tv_nsec - since->tv_nsec)) / 1000;
+}
+
+/* list a watch again, report what changed and set when it is next due */
+static void poll_watch_list( struct poll_watch *watch )
+{
+    struct dir *dir = watch->dir;
+    struct poll_item *items;
+    unsigned int count;
+    struct timespec before;
+    long long took;
+
+    clock_gettime( CLOCK_MONOTONIC, &before );
+    if (!poll_list( dir, &items, &count ))
+    {
+        if (watch->listed) poll_compare_lists( dir, watch->items, watch->count, items, count );
+        poll_free_items( watch->items, watch->count );
+        watch->items = items;
+        watch->count = count;
+        watch->listed = 1;
+    }
+    /* a listing that takes long is made less often: eight times as long between two */
+    took = poll_elapsed_us( &before ) * 10;
+    watch->interval = took * 8 < POLL_MIN_INTERVAL ? POLL_MIN_INTERVAL
+                      : took * 8 > POLL_MAX_INTERVAL ? POLL_MAX_INTERVAL : took * 8;
+    watch->due = current_time + watch->interval;
+}
+
+static long long poll_budget_us(void)
+{
+    static long long budget = -1;
+
+    if (budget == -1)
+    {
+        const char *value = getenv( "WINE_PS5_POLL_BUDGET_US" );
+        budget = value && *value ? atoll( value ) : POLL_TICK_BUDGET_US;
+        if (budget < 0) budget = POLL_TICK_BUDGET_US;
+    }
+    return budget;
+}
+
+static void poll_tick( void *private )
+{
+    unsigned int turns = list_count( &poll_watches ), listed = 0;
+    struct timespec start;
+
+    poll_timer = NULL;
+    clock_gettime( CLOCK_MONOTONIC, &start );
+    /* a directory released below may take its watch off the list */
+    while (turns-- && !list_empty( &poll_watches ))
+    {
+        struct poll_watch *watch = LIST_ENTRY( list_head( &poll_watches ), struct poll_watch, entry );
+        struct dir *dir = watch->dir;
+
+        if (watch->due <= current_time)
+        {
+            /* the watches left are listed first at the next tick */
+            if (listed && poll_elapsed_us( &start ) >= poll_budget_us()) break;
+            /* a report may complete the watch's last request and release its directory */
+            grab_object( dir );
+            poll_watch_list( watch );
+            listed++;
+            list_remove( &watch->entry );
+            list_add_tail( &poll_watches, &watch->entry );
+            release_object( dir );
+        }
+        else
+        {
+            list_remove( &watch->entry );
+            list_add_tail( &poll_watches, &watch->entry );
+        }
+    }
+    if (!list_empty( &poll_watches ))
+        poll_timer = add_timeout_user( current_time + POLL_MIN_INTERVAL, poll_tick, NULL );
+}
+
+static void poll_watch_free( struct dir *dir )
+{
+    struct poll_watch *watch = dir->poll;
+
+    if (!watch) return;
+    list_remove( &watch->entry );
+    poll_free_items( watch->items, watch->count );
+    free( watch );
+    dir->poll = NULL;
+    if (list_empty( &poll_watches ) && poll_timer)
+    {
+        remove_timeout_user( poll_timer );
+        poll_timer = NULL;
+    }
+}
+
+static int inotify_adjust_changes( struct dir *dir )
+{
+    struct poll_watch *watch;
+
+    if (dir->poll) return 1;
+    {
+        /* WinePS4 Settings: WINEPS4_DIR_POLL=0 turns the polling off (no watch ever fires) */
+        const char *off = getenv( "WINEPS4_DIR_POLL" );
+        if (off && !strcmp( off, "0" )) return 0;
+    }
+    if (!get_fd_unix_name( dir->fd ) || !(watch = calloc( 1, sizeof(*watch) ))) return 0;
+    dir->poll = watch;
+    watch->dir = dir;
+    watch->interval = POLL_MIN_INTERVAL;
+    /* the list the next ones are compared with is made now, before the caller can change anything */
+    watch->listed = !poll_list( dir, &watch->items, &watch->count );
+    watch->due = current_time + watch->interval;
+    list_add_tail( &poll_watches, &watch->entry );
+    if (!poll_timer) poll_timer = add_timeout_user( watch->due, poll_tick, NULL );
+    /* the watch lists the directory by name: its descriptor may be parked */
+    set_fd_watched_by_name( dir->fd );
+    return 1;
+}
+#else
 static int inotify_adjust_changes( struct dir *dir )
 {
     return 0;
 }
+#endif
 
 static void free_inode( struct inode *inode )
 {
@@ -1152,6 +1540,9 @@ struct object *create_dir_obj( struct fd *fd, unsigned int access, mode_t mode )
     dir->mode = mode;
     dir->uid  = ~(uid_t)0;
     dir->client_process = NULL;
+#ifdef PS5_POLL_CHANGES
+    dir->poll = NULL;
+#endif
     set_fd_user( fd, &dir_fd_ops, &dir->obj );
 
     dir_add_to_existing_notify( dir );

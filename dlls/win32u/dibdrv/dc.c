@@ -496,7 +496,17 @@ const struct gdi_dc_funcs dib_driver =
  * can paint to the same window.
  */
 
+#ifdef __PS4_WINE__
+/* The PS5 shows a window's drawing only when its surface is flushed, and a
+ * thread that draws without going idle is flushed only here. Counting from
+ * the first drawing after a flush, a DirectShow renderer drawing a frame
+ * every 41 ms had every other frame flushed: a 24 fps movie showed at 14.
+ * The period counts from the last forced flush instead, and is one 60 Hz
+ * frame: each frame drawn later than that is shown at once. */
+#define FLUSH_PERIOD 16
+#else
 #define FLUSH_PERIOD 50  /* time in ms since drawing started for forcing a surface flush */
+#endif
 
 struct windrv_physdev
 {
@@ -521,8 +531,12 @@ static inline void lock_surface( struct windrv_physdev *dev )
     if (!dev->lock_count++)
     {
         window_surface_lock( surface );
+#ifdef __PS4_WINE__
+        if (!surface->draw_start_ticks) surface->draw_start_ticks = NtGetTickCount();
+#else
         if (IsRectEmpty( dev->dibdrv->bounds ) || !surface->draw_start_ticks)
             surface->draw_start_ticks = NtGetTickCount();
+#endif
     }
 }
 
@@ -532,9 +546,18 @@ static inline void unlock_surface( struct windrv_physdev *dev )
 
     if (!--dev->lock_count)
     {
+#ifdef __PS4_WINE__
+        DWORD now = NtGetTickCount();
+        BOOL flush = now - surface->draw_start_ticks >= FLUSH_PERIOD;
+
+        if (flush) surface->draw_start_ticks = now;
+        window_surface_unlock( surface );
+        if (flush) window_surface_flush( dev->surface );
+#else
         DWORD ticks = NtGetTickCount() - surface->draw_start_ticks;
         window_surface_unlock( surface );
         if (ticks > FLUSH_PERIOD) window_surface_flush( dev->surface );
+#endif
     }
 }
 

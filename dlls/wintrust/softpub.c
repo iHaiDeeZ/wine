@@ -28,7 +28,60 @@
 #include "winnls.h"
 #include "wine/debug.h"
 
+#include "codesign_roots.h"
+
 WINE_DEFAULT_DEBUG_CHANNEL(wintrust);
+
+/* The chain engine Authenticode verification uses: the system Root store
+ * plus the code-signing roots Windows trusts that TLS root bundles leave out
+ * (codesign_roots.h). Only signature checks see them; TLS keeps the plain
+ * Root store. Created once, on first use. */
+static HCERTCHAINENGINE codesign_engine;
+
+static HCERTCHAINENGINE get_codesign_engine(void)
+{
+    CERT_CHAIN_ENGINE_CONFIG config;
+    HCERTSTORE roots = NULL, system = NULL, extra = NULL;
+    HCERTCHAINENGINE engine = NULL;
+    DWORD i, added = 0;
+
+    if (codesign_engine) return codesign_engine;
+    if (!(roots = CertOpenStore(CERT_STORE_PROV_COLLECTION, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL)) ||
+        !(extra = CertOpenStore(CERT_STORE_PROV_MEMORY, X509_ASN_ENCODING, 0, CERT_STORE_CREATE_NEW_FLAG, NULL)) ||
+        !(system = CertOpenSystemStoreW(0, L"Root")))
+    {
+        WARN("could not open the root stores: %08lx\n", GetLastError());
+        goto done;
+    }
+    for (i = 0; i < ARRAY_SIZE(codesign_roots); i++)
+    {
+        if (CertAddEncodedCertificateToStore(extra, X509_ASN_ENCODING, codesign_roots[i].data,
+                                             codesign_roots[i].size, CERT_STORE_ADD_ALWAYS, NULL))
+            added++;
+        else
+            WARN("code-signing root %lu not added: %08lx\n", i, GetLastError());
+    }
+    CertAddStoreToCollection(roots, system, 0, 0);
+    CertAddStoreToCollection(roots, extra, 0, 0);
+    memset(&config, 0, sizeof(config));
+    config.cbSize = sizeof(config);
+    config.hExclusiveRoot = roots;
+    if (!CertCreateCertificateChainEngine(&config, &engine))
+    {
+        WARN("no code-signing chain engine: %08lx\n", GetLastError());
+        engine = NULL;
+        goto done;
+    }
+    TRACE("chain engine %p with %lu code-signing roots\n", engine, added);
+    if (InterlockedCompareExchangePointer((void **)&codesign_engine, engine, NULL))
+        CertFreeCertificateChainEngine(engine);
+
+done:
+    if (roots) CertCloseStore(roots, 0);
+    if (extra) CertCloseStore(extra, 0);
+    if (system) CertCloseStore(system, 0);
+    return codesign_engine;
+}
 
 HRESULT WINAPI SoftpubDefCertInit(CRYPT_PROVIDER_DATA *data)
 {
@@ -1087,7 +1140,7 @@ static void WINTRUST_CreateChainPolicyCreateInfo(
         chainPara->RequestedUsage.Usage.cUsageIdentifier = 0;
     }
     info->cbSize = sizeof(WTD_GENERIC_CHAIN_POLICY_CREATE_INFO);
-    info->hChainEngine = NULL;
+    info->hChainEngine = get_codesign_engine();
     info->pChainPara = chainPara;
     if (data->dwProvFlags & CPD_REVOCATION_CHECK_END_CERT)
         info->dwFlags = CERT_CHAIN_REVOCATION_CHECK_END_CERT;

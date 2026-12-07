@@ -743,8 +743,13 @@ static HRESULT dsound_render_cleanup_stream(struct strmbase_filter *iface)
 static HRESULT dsound_render_wait_state(struct strmbase_filter *iface, DWORD timeout)
 {
     struct dsound_render *filter = impl_from_strmbase_filter(iface);
+    DWORD ret;
 
-    if (WaitForSingleObject(filter->state_event, timeout) == WAIT_TIMEOUT)
+    /* As renderer_wait_state(): wait without the filter lock GetState() holds. */
+    LeaveCriticalSection(&filter->filter.filter_cs);
+    ret = WaitForSingleObject(filter->state_event, timeout);
+    EnterCriticalSection(&filter->filter.filter_cs);
+    if (ret == WAIT_TIMEOUT)
         return VFW_S_STATE_INTERMEDIATE;
     return S_OK;
 }

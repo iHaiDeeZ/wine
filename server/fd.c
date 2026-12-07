@@ -112,6 +112,16 @@
 # define USE_EPOLL
 #endif /* HAVE_SYS_EPOLL_H && HAVE_EPOLL_CREATE */
 
+#if defined(__PS4_WINE__) && !defined(USE_EPOLL) && !defined(HAVE_KQUEUE)
+/* (v01.20) The PS4's libkernel has kqueue/kevent (ps4-kit's <sys/event.h> declares FreeBSD 9's ABI).
+ * Without them the server's loop polled its whole descriptor table - a request socket per thread of
+ * every program, pipes, sockets, files: hundreds - on every wake, before each request; OrbisDesk
+ * measured ~120 us per SetEvent with 260-320 of them. Wine's own BSD branch below is used, after a
+ * self-test (init_epoll); WINEPS4_SERVER_KQUEUE=0 (Settings) keeps the old poll() loop. */
+# include <sys/event.h>
+# define HAVE_KQUEUE 1
+#endif
+
 #if defined(HAVE_PORT_H) && defined(HAVE_PORT_CREATE)
 # include <port.h>
 # define USE_EVENT_PORTS
@@ -651,9 +661,54 @@ static inline void main_loop_epoll(void)
 
 static int kqueue_fd = -1;
 
+#ifdef __PS4_WINE__
+extern volatile int ps4_server_where;
+
+/* a pipe's read end registered, one byte written, exactly that event back from a zero-timeout kevent */
+static int ps4_kqueue_works( int kq )
+{
+    static const struct timespec zero;
+    struct kevent ev, out;
+    int p[2], ok = 0;
+
+    if (pipe( p ) == -1) return 0;
+    EV_SET( &ev, p[0], EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, (void *)(long)7 );
+    if (!kevent( kq, &ev, 1, NULL, 0, NULL ) && write( p[1], "k", 1 ) == 1 &&
+        kevent( kq, NULL, 0, &out, 1, &zero ) == 1 && out.ident == (uintptr_t)p[0] &&
+        out.filter == EVFILT_READ && out.udata == (void *)(long)7)
+        ok = 1;
+    EV_SET( &ev, p[0], EVFILT_READ, EV_DELETE, 0, 0, 0 );
+    kevent( kq, &ev, 1, NULL, 0, NULL );
+    close( p[0] );
+    close( p[1] );
+    return ok;
+}
+#endif
+
 static inline void init_epoll(void)
 {
+#ifdef __PS4_WINE__
+    const char *env = getenv( "WINEPS4_SERVER_KQUEUE" );
+    int e = 0;
+
+    if (env && !strcmp( env, "0" ))
+    {
+        fprintf( stderr, "wineps4: wineserver waits with poll() (Settings: kqueue off)\n" );
+        return;
+    }
     kqueue_fd = kqueue();
+    e = errno;
+    if (kqueue_fd != -1 && !ps4_kqueue_works( kqueue_fd ))
+    {
+        e = errno;
+        close( kqueue_fd );
+        kqueue_fd = -1;
+    }
+    fprintf( stderr, "wineps4: wineserver waits with %s%s%s\n", kqueue_fd != -1 ? "kqueue" : "poll(): kqueue failed: ",
+             kqueue_fd != -1 ? "" : strerror( e ), kqueue_fd != -1 ? " (its ready descriptors only)" : "" );
+#else
+    kqueue_fd = kqueue();
+#endif
 }
 
 static inline void set_fd_epoll_events( struct fd *fd, int user, int events )
@@ -718,12 +773,22 @@ static inline void main_loop_epoll(void)
 
     while (active_users)
     {
+#ifdef __PS4_WINE__
+        ps4_server_where = 3;
+#endif
         timeout = get_next_timeout( &ts );
 
         if (!active_users) break;  /* last user removed by a timeout */
         if (kqueue_fd == -1) break;  /* an error occurred with kqueue */
 
+#ifdef __PS4_WINE__
+        ps4_server_where = 0;
+#endif
         ret = kevent( kqueue_fd, NULL, 0, events, ARRAY_SIZE( events ), timeout == -1 ? NULL : &ts );
+#ifdef __PS4_WINE__
+        ps4_server_where = 2;
+        if (ret == -1) ret = 0;  /* (EINTR: a signal; the loop goes round) */
+#endif
 
         set_current_time();
 
@@ -3448,6 +3513,17 @@ DECL_HANDLER(get_handle_unix_name)
         else set_error( STATUS_OBJECT_TYPE_MISMATCH );
         release_object( fd );
     }
+}
+
+const char *get_fd_unix_name( struct fd *fd )
+{
+    return fd->unix_name;
+}
+
+/* a directory whose changes are found by listing it by name (change.c); our
+ * parking keeps any fd with a queued wait, so nothing to mark yet */
+void set_fd_watched_by_name( struct fd *fd )
+{
 }
 
 /* get a Unix fd to access a file */

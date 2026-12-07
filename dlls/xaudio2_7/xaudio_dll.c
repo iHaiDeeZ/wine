@@ -1655,7 +1655,9 @@ static HRESULT WINAPI IXAudio2Impl_CreateSourceVoice(IXAudio2 *iface,
             src->effect_chain);
     free_voice_sends(faudio_sends);
     if(FAILED(hr)){
-        LeaveCriticalSection(&This->lock);
+        /* (WinePS4 v01.20, Valve's b140b1a3a2) the voice's lock, not the engine's (left above): held,
+         * the next CreateSourceVoice walking the voices hung (an xWMA voice fails on the PS4) */
+        LeaveCriticalSection(&src->lock);
         free_effect_chain(src->effect_chain);
         return hr;
     }

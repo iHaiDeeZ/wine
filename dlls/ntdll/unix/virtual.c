@@ -2491,25 +2491,114 @@ static SIZE_T get_committed_size( struct file_view *view, void *base, size_t max
 
 
 /***********************************************************************
+ *           commit_pages
+ *
+ * Commit a range of pages. When the host cannot give them memory (ENOMEM),
+ * Windows reports the commit limit and leaves the pages as they were, so a
+ * reserved range stays reserved and the caller can free memory and retry.
+ */
+static NTSTATUS commit_pages( struct file_view *view, void *base, SIZE_T size, ULONG protect )
+{
+    struct { char *base; SIZE_T size; BYTE vprot; } stack_runs[16], *runs = stack_runs, *grown;
+    SIZE_T done, count = 0, max = ARRAY_SIZE(stack_runs), i;
+    char *start, *end;
+    NTSTATUS status;
+
+    /* the pages' protections as they are, in runs, to put back if the host refuses */
+    for (done = 0; done < size; done += runs[count++].size)
+    {
+        if (count == max)
+        {
+            if (!(grown = malloc( 2 * max * sizeof(*runs) )))
+            {
+                if (runs != stack_runs) free( runs );
+                return STATUS_NO_MEMORY;
+            }
+            memcpy( grown, runs, count * sizeof(*runs) );
+            if (runs != stack_runs) free( runs );
+            runs = grown;
+            max *= 2;
+        }
+        runs[count].base = (char *)base + done;
+        runs[count].size = get_vprot_range_size( runs[count].base, size - done, ~0, &runs[count].vprot );
+    }
+
+    errno = 0;
+    status = set_protection( view, base, size, protect );
+    if (status == STATUS_ACCESS_DENIED && errno == ENOMEM)
+    {
+        WARN( "no memory to commit %p-%p\n", base, (char *)base + size - 1 );
+        for (i = 0; i < count; i++) set_page_vprot( runs[i].base, runs[i].size, runs[i].vprot );
+        /* host pages that only hold pages left reserved give back what the host took for them */
+        for (i = 0; is_view_valloc( view ) && i < count; i++)
+        {
+            if (runs[i].vprot & VPROT_COMMITTED) continue;
+            start = runs[i].base;
+            while (i + 1 < count && !(runs[i + 1].vprot & VPROT_COMMITTED)) i++;
+            end = ROUND_ADDR( runs[i].base + runs[i].size, host_page_mask );
+            start = (char *)ROUND_SIZE( 0, start, host_page_mask );
+            if (start >= end) continue;
+            anon_mmap_fixed( start, end - start, PROT_NONE, 0 );
+            kernel_writewatch_register_range( view, start, end - start );
+        }
+        if (mprotect_range( base, size, 0, 0 ))
+            ERR( "cannot restore the protection of %p-%p\n", base, (char *)base + size - 1 );
+        status = STATUS_COMMITMENT_LIMIT;
+    }
+    if (runs != stack_runs) free( runs );
+    return status;
+}
+
+
+/***********************************************************************
  *           decommit_pages
  *
  * Decommit some pages of a given view.
  * virtual_mutex must be held by caller.
  */
+static NTSTATUS clear_committed_pages( char *start, char *end )
+{
+    char *page;
+
+    for (page = start; page < end; page += page_size)
+    {
+        if (!(get_page_vprot( page ) & VPROT_COMMITTED)) continue;
+        if (mprotect_range( page, page_size, VPROT_READ | VPROT_WRITE, VPROT_GUARD | VPROT_WRITEWATCH ))
+            return STATUS_ACCESS_DENIED;
+        memset( page, 0, page_size );
+    }
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size )
 {
-    char *host_end, *host_start = (char *)ROUND_SIZE( 0, base, host_page_mask );
+    char *end, *host_end, *host_start = (char *)ROUND_SIZE( 0, base, host_page_mask );
+    NTSTATUS status = STATUS_SUCCESS;
 
-    if (!size)
+    if (!size) size = view->size;
+    end = base + size;
+    host_end = ROUND_ADDR( end, host_page_mask );
+
+    /* A host page that also holds pages staying committed cannot be replaced,
+     * so the decommitted pages in it keep their contents, and committing them
+     * again would return those instead of zeroes. Clear them. */
+    if (host_start >= host_end) status = clear_committed_pages( base, end );
+    else
     {
-        size = view->size;
-        host_end = host_start + view->size;
+        status = clear_committed_pages( base, host_start );
+        if (!status) status = clear_committed_pages( host_end, end );
     }
-    else host_end = ROUND_ADDR( base + size, host_page_mask );
+    if (status)
+    {
+        mprotect_range( base, size, 0, 0 );
+        return status;
+    }
 
     if (host_start < host_end) anon_mmap_fixed( host_start, host_end - host_start, PROT_NONE, 0 );
     set_page_vprot_bits( base, size, 0, VPROT_COMMITTED );
     if (host_start < host_end) kernel_writewatch_register_range( view, host_start, host_end - host_start );
+    /* the partial host pages get the protection their remaining pages need */
+    if (host_page_mask != page_mask && mprotect_range( base, size, 0, 0 )) return STATUS_ACCESS_DENIED;
     return STATUS_SUCCESS;
 }
 
@@ -5222,7 +5311,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
         if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
         else if (view->protect & SEC_FILE) status = STATUS_ALREADY_COMMITTED;
         else if (view->protect & VPROT_FREE_PLACEHOLDER) status = STATUS_CONFLICTING_ADDRESSES;
-        else if (!(status = set_protection( view, base, size, protect )) && (view->protect & SEC_RESERVE))
+        else if (!(status = commit_pages( view, base, size, protect )) && (view->protect & SEC_RESERVE))
         {
             SERVER_START_REQ( add_mapping_committed_range )
             {
@@ -5604,7 +5693,15 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
         /* Make sure all the pages are committed */
         if (get_committed_size( view, base, size, &vprot, VPROT_COMMITTED ) >= size && (vprot & VPROT_COMMITTED))
         {
-            old = get_win32_prot( vprot, view->protect );
+            /* Windows reports a writable image page as PAGE_READWRITE once
+             * it has been written, and the program that re-protects one has
+             * written it: its data lives there. Wine maps such pages writable
+             * from the start and never sees the write, so report the copied
+             * form; Chromium checks for exactly PAGE_READWRITE here. */
+            if ((view->protect & SEC_IMAGE) && (vprot & VPROT_WRITECOPY))
+                old = get_win32_prot( (vprot & ~VPROT_WRITECOPY) | VPROT_WRITE, view->protect );
+            else
+                old = get_win32_prot( vprot, view->protect );
             status = set_protection( view, base, size, new_prot );
         }
         else status = STATUS_NOT_COMMITTED;
@@ -6814,7 +6911,27 @@ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *bu
 {
     unsigned int status;
 
-    if (virtual_check_buffer_for_read( buffer, size ))
+    if (!virtual_check_buffer_for_read( buffer, size ))
+    {
+        status = STATUS_PARTIAL_COPY;
+        size = 0;
+    }
+#ifdef __PS4_WINE__
+    else if (process == GetCurrentProcess())
+    {
+        if (virtual_check_buffer_for_write( addr, size ))
+        {
+            memmove( addr, buffer, size );
+            status = STATUS_SUCCESS;
+        }
+        else
+        {
+            status = STATUS_PARTIAL_COPY;
+            size = 0;
+        }
+    }
+#endif
+    else
     {
         SERVER_START_REQ( write_process_memory )
         {
@@ -6825,11 +6942,6 @@ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *bu
             size = reply->written;
         }
         SERVER_END_REQ;
-    }
-    else
-    {
-        status = STATUS_PARTIAL_COPY;
-        size = 0;
     }
     if (bytes_written) *bytes_written = size;
     return status;

@@ -1804,6 +1804,15 @@ char __thiscall ctype_char_narrow_ch(const ctype_char *this, char ch, char dflt)
 
 /* ?narrow@?$ctype@D@std@@QBEPBDPBD0DPAD@Z */
 /* ?narrow@?$ctype@D@std@@QEBAPEBDPEBD0DPEAD@Z */
+#if defined(__i386__) && _MSVCP_VER >= 80 && _MSVCP_VER <= 90
+/* Native narrow() only jumps to do_narrow() through the vtable. basic_streambuf::sputn()
+ * compiles to the same code, with xsputn() in that slot, and native shares one copy:
+ * programs whose imports were rebuilt from addresses call sputn() through this export. */
+__ASM_STDCALL_FUNC(ctype_char_narrow_vtbl, 0,
+        "movl (%ecx), %eax\n\t"
+        "jmp *32(%eax)")
+#endif
+
 DEFINE_THISCALL_WRAPPER(ctype_char_narrow, 20)
 const char* __thiscall ctype_char_narrow(const ctype_char *this,
         const char *first, const char *last, char dflt, char *dest)

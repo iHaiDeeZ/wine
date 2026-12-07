@@ -2464,6 +2464,12 @@ NTSTATUS WINAPI NtSignalAndWaitForSingleObject( HANDLE signal, HANDLE wait,
  */
 NTSTATUS WINAPI NtYieldExecution(void)
 {
+#ifdef __PS4_WINE__
+    /* (v01.20) no getrusage before and after (two more kernel calls a yield, for a status games
+     * spinning on SwitchToThread hardly read; OrbisDesk's delay-yield change) */
+    sched_yield();
+    return STATUS_SUCCESS;
+#endif
 #ifdef HAVE_SCHED_YIELD
 #ifdef RUSAGE_THREAD
     struct rusage u1, u2;

@@ -3425,7 +3425,7 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
         }
         sndbuf = *(DWORD *)get_req_data();
 
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__PS4_WINE__)
         if (!sndbuf)
         {
             /* setsockopt fails if a zero value is passed */

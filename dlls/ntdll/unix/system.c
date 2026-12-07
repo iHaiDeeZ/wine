@@ -1518,6 +1518,35 @@ end:
     return nt_status;
 }
 
+#elif defined(__PS4_WINE__)
+
+/* (v01.20) GetLogicalProcessorInformation(Ex) failed off Linux and macOS (the MSVC Concurrency
+ * Runtime, and games counting cores with it, gave up). The PS4's Jaguar: one package, one NUMA node,
+ * no SMT; per core 32 KiB 2-way L1i and 32 KiB 8-way L1d; a 2 MiB 16-way L2 for each module of four */
+static NTSTATUS create_logical_proc_info(void)
+{
+    CACHE_DESCRIPTOR l1i = { 1, 2, 64, 32 * 1024, CacheInstruction };
+    CACHE_DESCRIPTOR l1d = { 1, 8, 64, 32 * 1024, CacheData };
+    CACHE_DESCRIPTOR l2 = { 2, 16, 64, 2 * 1024 * 1024, CacheUnified };
+    unsigned int n = peb->NumberOfProcessors, i;
+    ULONG_PTR all = 0, mask;
+
+    if (!n || n > 8) n = 8;
+    for (i = 0; i < n; i++) all |= (ULONG_PTR)1 << i;
+    for (i = 0; i < n; i++)
+    {
+        mask = (ULONG_PTR)1 << i;
+        if (!logical_proc_info_add_by_id( RelationProcessorPackage, 0, mask )) return STATUS_NO_MEMORY;
+        if (!logical_proc_info_add_by_id( RelationProcessorCore, i, mask )) return STATUS_NO_MEMORY;
+        if (!logical_proc_info_add_cache( mask, &l1i )) return STATUS_NO_MEMORY;
+        if (!logical_proc_info_add_cache( mask, &l1d )) return STATUS_NO_MEMORY;
+        if (!(i % 4) && !logical_proc_info_add_cache( all & ((ULONG_PTR)0xf << i), &l2 )) return STATUS_NO_MEMORY;
+    }
+    if (!logical_proc_info_add_numa_node( all, 0 )) return STATUS_NO_MEMORY;
+    logical_proc_info_add_group( n, all );
+    return STATUS_SUCCESS;
+}
+
 #else
 
 static NTSTATUS create_logical_proc_info(void)
@@ -1588,10 +1617,24 @@ static void init_logical_proc_info(void)
  *
  * Init a couple of places with CPU related information.
  */
+#ifdef __PS4_WINE__
+extern int ps4_app_cpu_count( void );  /* (port/ps4_wine_port.c) */
+#endif
+
 void init_cpu_info(void)
 {
     long num;
 
+#ifdef __PS4_WINE__
+    /* (v01.20) The cores the app may run on (7 of the PS4's 8; WINEPS4_CPU_COUNT in Settings sets
+     * another), not the machine's 8: games and DXVK start a worker per CPU, and an eighth had no core */
+    if ((num = ps4_app_cpu_count()) > 0)
+    {
+        peb->NumberOfProcessors = num;
+        init_cpu_model();
+        return;
+    }
+#endif
 #ifdef _SC_NPROCESSORS_ONLN
     num = sysconf(_SC_NPROCESSORS_ONLN);
     if (num < 1)

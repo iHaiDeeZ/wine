@@ -31,17 +31,32 @@ WINE_DECLARE_DEBUG_CHANNEL(winediag);
 
 static char *get_fqdn(void)
 {
-    char *ret;
-    DWORD size = 0;
+    WCHAR local[256], *wide = local;
+    DWORD size = ARRAY_SIZE(local);
+    char *ret = NULL;
+    int count;
 
-    GetComputerNameExA( ComputerNamePhysicalDnsFullyQualified, NULL, &size );
-    if (GetLastError() != ERROR_MORE_DATA) return NULL;
-    if (!(ret = malloc( size ))) return NULL;
-    if (!GetComputerNameExA( ComputerNamePhysicalDnsFullyQualified, ret, &size ))
+    /* A fresh wide lookup avoids the ANSI size probe's duplicate registry
+     * queries. Do not cache the name: it can change during the process. */
+    if (!GetComputerNameExW( ComputerNamePhysicalDnsFullyQualified, wide, &size ))
+    {
+        SIZE_T bytes = (SIZE_T)size * sizeof(*wide);
+
+        if (GetLastError() != ERROR_MORE_DATA || size <= ARRAY_SIZE(local) ||
+            bytes / sizeof(*wide) != size) return NULL;
+        if (!(wide = malloc( bytes ))) return NULL;
+        if (!GetComputerNameExW( ComputerNamePhysicalDnsFullyQualified, wide, &size )) goto done;
+    }
+    count = WideCharToMultiByte( CP_ACP, 0, wide, -1, NULL, 0, NULL, NULL );
+    if (!count || !(ret = malloc( count ))) goto done;
+    if (!WideCharToMultiByte( CP_ACP, 0, wide, -1, ret, count, NULL, NULL ))
     {
         free( ret );
-        return NULL;
+        ret = NULL;
     }
+
+done:
+    if (wide != local) free( wide );
     return ret;
 }
 

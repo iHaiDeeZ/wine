@@ -1622,7 +1622,7 @@ static BOOL write_gpu_to_registry( const struct gpu *gpu, const struct pci_id *p
     if (!memory_size) memory_size = 1073741824;
 
     set_reg_value( hkey, qw_memory_sizeW, REG_QWORD, &memory_size, sizeof(memory_size) );
-    value = (ULONG)min( memory_size, (ULONGLONG)ULONG_MAX );
+    value = (ULONG)min( memory_size, (ULONGLONG)0xffffffff );
     set_reg_value( hkey, memory_sizeW, REG_DWORD, &value, sizeof(value) );
 
     set_reg_ascii_value( hkey, "DriverVersion", driver_vendor_to_version( pci->vendor ) );

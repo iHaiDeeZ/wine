@@ -161,6 +161,8 @@ static inline timeout_t abstime_to_timeout( abstime_t abstime )
 
 extern void set_current_time( void );
 extern struct timeout_user *add_timeout_user( timeout_t when, timeout_callback func, void *private );
+extern const char *get_fd_unix_name( struct fd *fd );
+extern void set_fd_watched_by_name( struct fd *fd );
 extern void remove_timeout_user( struct timeout_user *user );
 extern const char *get_timeout_str( timeout_t timeout );
 

@@ -524,14 +524,85 @@ static HRESULT create_texture(ID3D11Device *device, const void *data, SIZE_T siz
     return hr;
 }
 
+/* A view of every mip level of the texture, in the format it was made with.
+ * As native, a cube texture gets a cube view and any other 2D texture a 2D
+ * view, which shows only the first slice of an array. The view holds the only
+ * reference to the texture. (prospero-win 1052) */
+static HRESULT create_shader_resource_view(ID3D11Device *device, const void *data, SIZE_T size,
+        D3DX11_IMAGE_LOAD_INFO *load_info, ID3D11ShaderResourceView **view)
+{
+    D3D11_SHADER_RESOURCE_VIEW_DESC desc = { 0 };
+    D3D11_RESOURCE_DIMENSION dimension;
+    D3D11_TEXTURE2D_DESC desc_2d;
+    D3D11_TEXTURE3D_DESC desc_3d;
+    ID3D11Texture2D *texture_2d;
+    ID3D11Texture3D *texture_3d;
+    ID3D11Resource *texture;
+    HRESULT hr;
+
+    if (FAILED(hr = create_texture(device, data, size, load_info, &texture)))
+        return hr;
+
+    ID3D11Resource_GetType(texture, &dimension);
+    if (dimension == D3D11_RESOURCE_DIMENSION_TEXTURE3D
+            && SUCCEEDED(ID3D11Resource_QueryInterface(texture, &IID_ID3D11Texture3D, (void **)&texture_3d)))
+    {
+        ID3D11Texture3D_GetDesc(texture_3d, &desc_3d);
+        ID3D11Texture3D_Release(texture_3d);
+        desc.Format = desc_3d.Format;
+        desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D;
+        desc.Texture3D.MipLevels = desc_3d.MipLevels;
+    }
+    else if (dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D
+            && SUCCEEDED(ID3D11Resource_QueryInterface(texture, &IID_ID3D11Texture2D, (void **)&texture_2d)))
+    {
+        ID3D11Texture2D_GetDesc(texture_2d, &desc_2d);
+        ID3D11Texture2D_Release(texture_2d);
+        desc.Format = desc_2d.Format;
+        if (desc_2d.MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE)
+        {
+            desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+            desc.TextureCube.MipLevels = desc_2d.MipLevels;
+        }
+        else
+        {
+            desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            desc.Texture2D.MipLevels = desc_2d.MipLevels;
+        }
+    }
+    else
+    {
+        FIXME("Unhandled resource dimension %d.\n", dimension);
+        ID3D11Resource_Release(texture);
+        return E_NOTIMPL;
+    }
+
+    hr = ID3D11Device_CreateShaderResourceView(device, texture, &desc, view);
+    ID3D11Resource_Release(texture);
+    return hr;
+}
+
 HRESULT WINAPI D3DX11CreateShaderResourceViewFromMemory(ID3D11Device *device, const void *data,
         SIZE_T data_size, D3DX11_IMAGE_LOAD_INFO *load_info, ID3DX11ThreadPump *pump,
         ID3D11ShaderResourceView **view, HRESULT *hresult)
 {
-    FIXME("device %p, data %p, data_size %Iu, load_info %p, pump %p, view %p, hresult %p stub!\n",
+    HRESULT hr;
+
+    TRACE("device %p, data %p, data_size %Iu, load_info %p, pump %p, view %p, hresult %p.\n",
             device, data, data_size, load_info, pump, view, hresult);
 
-    return E_NOTIMPL;
+    if (!device)
+        return E_INVALIDARG;
+    if (!data)
+        return E_FAIL;
+
+    if (pump)
+        FIXME("D3DX11 thread pump is currently unimplemented.\n");
+
+    hr = create_shader_resource_view(device, data, data_size, load_info, view);
+    if (hresult)
+        *hresult = hr;
+    return hr;
 }
 
 HRESULT WINAPI D3DX11CreateTextureFromFileA(ID3D11Device *device, const char *filename,
