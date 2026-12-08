@@ -152,5 +152,15 @@ NTSTATUS wine_vk_call(unsigned int code, void *params);
 #else
 #define UNIX_CALL(code, params) WINE_UNIX_CALL(unix_ ## code, params)
 #endif
+/* (Proton: a Unix side exception ends the program, no assertion dialog) */
+#define UNIX_CALL_CHECKED(code, params)                           \
+    do {                                                          \
+        NTSTATUS status = UNIX_CALL(code, params);                \
+        if (status)                                               \
+        {                                                         \
+            ERR("Exception %#lx in Unix call.\n", status);        \
+            ExitProcess(3);                                       \
+        }                                                         \
+    } while (0)
 
 #endif /* __WINE_VULKAN_LOADER_H */

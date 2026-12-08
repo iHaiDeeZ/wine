@@ -338,6 +338,7 @@ static void framebuffer_surface_resize( struct opengl_drawable *drawable )
     struct wgl_pixel_format draw_desc = pixel_formats[drawable->format - 1], read_desc = draw_desc;
     RECT rect;
 
+    memset( &rect, 0, sizeof(rect) );
     NtUserGetClientRect( drawable->client->hwnd, &rect, NtUserGetDpiForWindow( drawable->client->hwnd ) );
     if (!rect.right) rect.right = 1;
     if (!rect.bottom) rect.bottom = 1;
