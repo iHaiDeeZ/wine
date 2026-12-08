@@ -330,6 +330,21 @@ uint32_t FACTAudioEngine_Initialize(
 		pEngine
 	);
 
+	/* WinePS4 (v01.28): streamed waves read ahead (FACT_internal.c; WINEPS4_XACT_READ_AHEAD=0: off) */
+	if (FAudio_PlatformSwitchOn("WINEPS4_XACT_READ_AHEAD"))
+	{
+		pEngine->prefetchLock = FAudio_PlatformCreateMutex();
+		pEngine->prefetchEvent = FAudio_PlatformCreateEvent();
+		if (pEngine->prefetchLock != NULL && pEngine->prefetchEvent != NULL)
+		{
+			pEngine->prefetchThread = FAudio_PlatformCreateThread(
+				FACT_INTERNAL_PrefetchThread,
+				"FACT stream reader",
+				pEngine
+			);
+		}
+	}
+
 	FAudio_PlatformUnlockMutex(pEngine->apiLock);
 	return 0;
 }
@@ -370,6 +385,29 @@ uint32_t FACTAudioEngine_ShutDown(FACTAudioEngine *pEngine)
 	while (pEngine->sbList != NULL)
 	{
 		FACTSoundBank_Destroy((FACTSoundBank*) pEngine->sbList->entry);
+	}
+
+	/* WinePS4: the stream reader, now that no wave is left */
+	if (pEngine->prefetchThread != NULL)
+	{
+		FAudio_PlatformLockMutex(pEngine->prefetchLock);
+		pEngine->prefetchQuit = true;
+		FAudio_PlatformUnlockMutex(pEngine->prefetchLock);
+		FAudio_PlatformSetEvent(pEngine->prefetchEvent);
+		FAudio_PlatformWaitThread(pEngine->prefetchThread, NULL);
+		pEngine->prefetchThread = NULL;
+	}
+	if (pEngine->prefetchEvent != NULL)
+	{
+		FAudio_PlatformDestroyEvent(pEngine->prefetchEvent);
+	}
+	if (pEngine->prefetchLock != NULL)
+	{
+		FAudio_PlatformDestroyMutex(pEngine->prefetchLock);
+	}
+	if (pEngine->prefetchPacketBuffer != NULL)
+	{
+		pEngine->pFree(pEngine->prefetchPacketBuffer);
 	}
 
 	/* Category data */
@@ -1828,6 +1866,12 @@ uint32_t FACTWaveBank_Prepare(
 	/* Engine references */
 	(*ppWave)->parentBank = pWaveBank;
 	(*ppWave)->parentCue = NULL;
+	(*ppWave)->prefetchCache = NULL;  /* (WinePS4: below, for a streamed wave) */
+	(*ppWave)->prefetchOffset = 0;
+	(*ppWave)->prefetchLen = 0;
+	(*ppWave)->prefetchState = 0;
+	(*ppWave)->prefetchQueued = false;
+	(*ppWave)->prefetchNext = NULL;
 	(*ppWave)->index = nWaveIndex;
 	(*ppWave)->notifyOnDestroy = false;
 	(*ppWave)->usercontext = NULL;
@@ -1993,6 +2037,16 @@ uint32_t FACTWaveBank_Prepare(
 		(*ppWave)->streamCache = (uint8_t*) pWaveBank->parentEngine->pMalloc(
 			(*ppWave)->streamSize
 		);
+		/* WinePS4: the buffer the reader thread reads the next one into (PCM and ADPCM: a second each;
+		 * the others are read whole, once) */
+		if (	pWaveBank->parentEngine->prefetchThread != NULL &&
+			(format.pcm.wFormatTag == FAUDIO_FORMAT_PCM ||
+			 format.pcm.wFormatTag == FAUDIO_FORMAT_MSADPCM)	)
+		{
+			(*ppWave)->prefetchCache = (uint8_t*) pWaveBank->parentEngine->pMalloc(
+				(*ppWave)->streamSize
+			);
+		}
 		(*ppWave)->streamOffset = entry->PlayRegion.dwOffset;
 
 		/* Read and submit first buffer from the WaveBank */
@@ -2134,6 +2188,11 @@ uint32_t FACTWave_Destroy(FACTWave *pWave)
 	);
 
 	FAudioVoice_DestroyVoice(pWave->voice);
+	if (pWave->prefetchCache != NULL)
+	{
+		FACT_INTERNAL_PrefetchCancel(pWave);
+		pWave->parentBank->parentEngine->pFree(pWave->prefetchCache);
+	}
 	if (pWave->streamCache != NULL)
 	{
 		pWave->parentBank->parentEngine->pFree(pWave->streamCache);

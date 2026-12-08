@@ -486,6 +486,16 @@ struct FACTAudioEngine
 	FAudioMutex apiLock;
 	bool initialized;
 
+	/* WinePS4 (v01.28): streamed waves' next buffers, read ahead by a thread of their own */
+	FAudioThread prefetchThread;
+	FAudioMutex prefetchLock;
+	void *prefetchEvent;
+	FACTWave *prefetchQueue;
+	FACTWave *prefetchBusy;
+	uint8_t *prefetchPacketBuffer;
+	uint32_t prefetchPacketBufferLen;
+	bool prefetchQuit;
+
 	/* Allocator callbacks */
 	FAudioMallocFunc pMalloc;
 	FAudioFreeFunc pFree;
@@ -579,6 +589,14 @@ struct FACTWave
 	uint32_t streamOffset;
 	uint8_t *streamCache;
 
+	/* WinePS4 (v01.28): the next buffer, read ahead (prefetchState 0 none, 1 asked, 2 read) */
+	uint8_t *prefetchCache;
+	uint32_t prefetchOffset;
+	uint32_t prefetchLen;
+	uint32_t prefetchState;
+	bool prefetchQueued;
+	FACTWave *prefetchNext;
+
 	/* FAudio references */
 	uint16_t srcChannels;
 	FAudioSourceVoice *voice;
@@ -654,6 +672,8 @@ FACTRPC* FACT_INTERNAL_GetRPC(FACTAudioEngine *engine, uint32_t code);
 /* FACT Thread */
 
 int32_t FAUDIOCALL FACT_INTERNAL_APIThread(void* enginePtr);
+int32_t FAUDIOCALL FACT_INTERNAL_PrefetchThread(void* enginePtr);
+void FACT_INTERNAL_PrefetchCancel(FACTWave *wave);
 
 /* FAudio callbacks */
 

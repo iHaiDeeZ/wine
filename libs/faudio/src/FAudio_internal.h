@@ -823,6 +823,12 @@ void FAudio_PlatformDestroyMutex(FAudioMutex mutex);
 void FAudio_PlatformLockMutex(FAudioMutex mutex);
 void FAudio_PlatformUnlockMutex(FAudioMutex mutex);
 void FAudio_sleep(uint32_t ms);
+/* WinePS4 (v01.28): auto-reset events for FACT's stream reader, and an on/off switch from the environment */
+void *FAudio_PlatformCreateEvent(void);
+void FAudio_PlatformSetEvent(void *event);
+void FAudio_PlatformWaitEvent(void *event);
+void FAudio_PlatformDestroyEvent(void *event);
+uint8_t FAudio_PlatformSwitchOn(const char *name);
 
 /* Time */
 

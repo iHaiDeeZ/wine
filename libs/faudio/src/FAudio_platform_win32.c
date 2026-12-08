@@ -738,7 +738,42 @@ void FAudio_PlatformWaitThread(FAudioThread thread, int32_t *retval)
 
 void FAudio_PlatformThreadPriority(FAudioThreadPriority priority)
 {
-	/* FIXME */
+	/* WinePS4 (v01.28): FACT's API thread asks for HIGH to match the mixing thread (time critical
+	 * since v01.27): it holds the engine's and the voices' locks every 10 ms, and at the game's
+	 * priority it could be pushed off its core while holding them, the mixer waiting */
+	if (priority == FAUDIO_THREAD_PRIORITY_HIGH)
+		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+	else if (priority == FAUDIO_THREAD_PRIORITY_LOW)
+		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+}
+
+void *FAudio_PlatformCreateEvent(void)
+{
+	return CreateEventW(NULL, FALSE, FALSE, NULL);
+}
+
+void FAudio_PlatformSetEvent(void *event)
+{
+	SetEvent(event);
+}
+
+void FAudio_PlatformWaitEvent(void *event)
+{
+	WaitForSingleObject(event, INFINITE);
+}
+
+void FAudio_PlatformDestroyEvent(void *event)
+{
+	CloseHandle(event);
+}
+
+/* on unless the environment has it as "0" (WinePS4's Settings write them so) */
+uint8_t FAudio_PlatformSwitchOn(const char *name)
+{
+	char value[8];
+	DWORD len = GetEnvironmentVariableA(name, value, sizeof(value));
+
+	return !(len == 1 && value[0] == '0');
 }
 
 uint64_t FAudio_PlatformGetThreadID(void)

@@ -1762,6 +1762,237 @@ threadstart:
 	return 0;
 }
 
+/* WinePS4 (v01.28): streamed waves' buffers read ahead. FACT reads a streamed wave's next buffer (a second
+ * of PCM or ADPCM) in FACT_INTERNAL_OnBufferEnd, a voice callback that FAudio's mixing thread runs: a read the
+ * disk was slow with (Bully's world streaming from the same disk) stopped the whole mixer, and the PS4's port
+ * ran dry ("the program wrote last 59 ms ago"). The engine's reader thread now reads each wave's next buffer
+ * as soon as the last one is submitted, into a second buffer, and the callback copies it from there; when it
+ * isn't there (not asked, not read yet, another part), the callback reads as before.
+ * WINEPS4_XACT_READ_AHEAD=0: off. */
+
+/* the buffer FACT_INTERNAL_OnBufferEnd reads next, computed as it does */
+static bool FACT_INTERNAL_NextStreamChunk(FACTWave *wave, uint32_t *offset, uint32_t *len)
+{
+	FACTWaveBankEntry *entry = &wave->parentBank->entries[wave->index];
+	uint32_t end, length;
+
+	if (wave->loopCount > 0 && entry->LoopRegion.dwTotalSamples > 0)
+	{
+		length = entry->LoopRegion.dwStartSample + entry->LoopRegion.dwTotalSamples;
+		if (entry->Format.wFormatTag == FACT_WAVEBANKMINIFORMAT_TAG_PCM)
+		{
+			length = (
+				length *
+				entry->Format.nChannels *
+				(1 << entry->Format.wBitsPerSample)
+			);
+		}
+		else if (entry->Format.wFormatTag == FACT_WAVEBANKMINIFORMAT_TAG_ADPCM)
+		{
+			length = (
+				length /
+				((entry->Format.wBlockAlign + 16) * 2) *
+				((entry->Format.wBlockAlign + 22) * entry->Format.nChannels)
+			);
+		}
+		else
+		{
+			length = entry->PlayRegion.dwLength;
+		}
+	}
+	else
+	{
+		length = entry->PlayRegion.dwLength;
+	}
+	end = entry->PlayRegion.dwOffset + length;
+	if (wave->streamOffset >= end || (wave->state & FACT_STATE_STOPPED))
+	{
+		return false;
+	}
+	*offset = wave->streamOffset;
+	*len = FAudio_min(
+		wave->streamSize,
+		length - (wave->streamOffset - entry->PlayRegion.dwOffset)
+	);
+	return *len > 0;
+}
+
+/* (with the engine's prefetchLock) */
+static void FACT_INTERNAL_PrefetchUnqueue(FACTAudioEngine *engine, FACTWave *wave)
+{
+	FACTWave **link = &engine->prefetchQueue;
+
+	if (!wave->prefetchQueued)
+	{
+		return;
+	}
+	while (*link != NULL && *link != wave)
+	{
+		link = &(*link)->prefetchNext;
+	}
+	if (*link == wave)
+	{
+		*link = wave->prefetchNext;
+	}
+	wave->prefetchNext = NULL;
+	wave->prefetchQueued = false;
+}
+
+/* asks the reader thread for the wave's next buffer */
+static void FACT_INTERNAL_PrefetchNext(FACTWave *wave)
+{
+	FACTAudioEngine *engine = wave->parentBank->parentEngine;
+	FACTWave **link;
+	uint32_t offset, len;
+
+	if (	wave->prefetchCache == NULL ||
+		engine->prefetchThread == NULL ||
+		!FACT_INTERNAL_NextStreamChunk(wave, &offset, &len) ||
+		len > wave->streamSize	)
+	{
+		return;
+	}
+	FAudio_PlatformLockMutex(engine->prefetchLock);
+	if (!engine->prefetchQuit && engine->prefetchBusy != wave)
+	{
+		wave->prefetchOffset = offset;
+		wave->prefetchLen = len;
+		wave->prefetchState = 1;
+		if (!wave->prefetchQueued)
+		{
+			link = &engine->prefetchQueue;
+			while (*link != NULL)
+			{
+				link = &(*link)->prefetchNext;
+			}
+			*link = wave;
+			wave->prefetchNext = NULL;
+			wave->prefetchQueued = true;
+		}
+		FAudio_PlatformSetEvent(engine->prefetchEvent);
+	}
+	FAudio_PlatformUnlockMutex(engine->prefetchLock);
+}
+
+/* the buffer at offset/len into the wave's stream cache, if the reader thread has it (it waits for one being
+ * read, 250 ms at most: reading it again meanwhile would only queue behind it on the disk) */
+static bool FACT_INTERNAL_PrefetchTake(FACTWave *wave, uint32_t offset, uint32_t len)
+{
+	FACTAudioEngine *engine = wave->parentBank->parentEngine;
+	bool ok = false;
+	uint32_t waited = 0;
+
+	if (wave->prefetchCache == NULL || engine->prefetchThread == NULL)
+	{
+		return false;
+	}
+	FAudio_PlatformLockMutex(engine->prefetchLock);
+	while (	engine->prefetchBusy == wave &&
+		wave->prefetchOffset == offset &&
+		wave->prefetchLen == len &&
+		waited < 250	)
+	{
+		FAudio_PlatformUnlockMutex(engine->prefetchLock);
+		FAudio_sleep(1);
+		waited += 1;
+		FAudio_PlatformLockMutex(engine->prefetchLock);
+	}
+	if (	wave->prefetchState == 2 &&
+		wave->prefetchOffset == offset &&
+		wave->prefetchLen == len	)
+	{
+		FAudio_memcpy(wave->streamCache, wave->prefetchCache, len);
+		ok = true;
+	}
+	if (engine->prefetchBusy != wave)
+	{
+		FACT_INTERNAL_PrefetchUnqueue(engine, wave);
+		wave->prefetchState = 0;
+	}
+	FAudio_PlatformUnlockMutex(engine->prefetchLock);
+	return ok;
+}
+
+/* before a wave's memory goes: out of the queue, and not being read */
+void FACT_INTERNAL_PrefetchCancel(FACTWave *wave)
+{
+	FACTAudioEngine *engine = wave->parentBank->parentEngine;
+
+	if (wave->prefetchCache == NULL || engine->prefetchLock == NULL)
+	{
+		return;
+	}
+	FAudio_PlatformLockMutex(engine->prefetchLock);
+	FACT_INTERNAL_PrefetchUnqueue(engine, wave);
+	while (engine->prefetchBusy == wave)
+	{
+		FAudio_PlatformUnlockMutex(engine->prefetchLock);
+		FAudio_sleep(1);
+		FAudio_PlatformLockMutex(engine->prefetchLock);
+	}
+	wave->prefetchState = 0;
+	FAudio_PlatformUnlockMutex(engine->prefetchLock);
+}
+
+int32_t FACT_INTERNAL_PrefetchThread(void* enginePtr)
+{
+	FACTAudioEngine *engine = (FACTAudioEngine*) enginePtr;
+	FACTWave *wave;
+	uint32_t offset, len;
+
+	/* (it mostly waits for the disk; it runs as soon as it has a buffer read) */
+	FAudio_PlatformThreadPriority(FAUDIO_THREAD_PRIORITY_HIGH);
+	for (;;)
+	{
+		FAudio_PlatformWaitEvent(engine->prefetchEvent);
+		for (;;)
+		{
+			FAudio_PlatformLockMutex(engine->prefetchLock);
+			if (engine->prefetchQuit)
+			{
+				FAudio_PlatformUnlockMutex(engine->prefetchLock);
+				return 0;
+			}
+			wave = engine->prefetchQueue;
+			if (wave == NULL)
+			{
+				FAudio_PlatformUnlockMutex(engine->prefetchLock);
+				break;
+			}
+			engine->prefetchQueue = wave->prefetchNext;
+			wave->prefetchNext = NULL;
+			wave->prefetchQueued = false;
+			engine->prefetchBusy = wave;
+			offset = wave->prefetchOffset;
+			len = wave->prefetchLen;
+			FAudio_PlatformUnlockMutex(engine->prefetchLock);
+
+			FACT_INTERNAL_ReadFile(
+				engine->pReadFile,
+				engine->pGetOverlappedResult,
+				wave->parentBank->io,
+				offset,
+				wave->parentBank->packetSize,
+				&engine->prefetchPacketBuffer,
+				&engine->prefetchPacketBufferLen,
+				engine->pRealloc,
+				wave->prefetchCache,
+				len
+			);
+
+			FAudio_PlatformLockMutex(engine->prefetchLock);
+			if (	wave->prefetchState == 1 &&
+				wave->prefetchOffset == offset &&
+				wave->prefetchLen == len	)
+			{
+				wave->prefetchState = 2;
+			}
+			engine->prefetchBusy = NULL;
+			FAudio_PlatformUnlockMutex(engine->prefetchLock);
+		}
+	}
+}
+
 /* FAudio callbacks */
 
 void FACT_INTERNAL_OnBufferEnd(FAudioVoiceCallback *callback, void* pContext)
@@ -1822,7 +2053,8 @@ void FACT_INTERNAL_OnBufferEnd(FAudioVoiceCallback *callback, void* pContext)
 		left
 	);
 
-	/* Read! */
+	/* Read! (WinePS4: from what the reader thread read ahead, when it has it) */
+	if (!FACT_INTERNAL_PrefetchTake(c->wave, c->wave->streamOffset, buffer.AudioBytes))
 	FACT_INTERNAL_ReadFile(
 		c->wave->parentBank->parentEngine->pReadFile,
 		c->wave->parentBank->parentEngine->pGetOverlappedResult,
@@ -1904,6 +2136,12 @@ void FACT_INTERNAL_OnBufferEnd(FAudioVoiceCallback *callback, void* pContext)
 			&buffer,
 			NULL
 		);
+	}
+
+	/* WinePS4: the next one read ahead, off the mixing thread */
+	if (!(buffer.Flags & FAUDIO_END_OF_STREAM))
+	{
+		FACT_INTERNAL_PrefetchNext(c->wave);
 	}
 }
 
