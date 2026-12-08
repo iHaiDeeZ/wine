@@ -158,6 +158,10 @@ static DWORD WINAPI FAudio_AudioClientThread(void *user)
 	UINT frames, padding = 0;
 
 	FAudio_set_thread_name(__func__);
+	/* WinePS4 (v01.27): above the game's own threads, as Windows' XAudio2 runs its mixer; on the PS4 a
+	 * Windows time critical thread runs 40 above its process's others (ntdll/unix/thread.c), still
+	 * below the desktop's and wineserver's (Bully's sound, XACT, ran dry about once a second) */
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 
 	hr = IAudioClient_GetService(
 		args->client,

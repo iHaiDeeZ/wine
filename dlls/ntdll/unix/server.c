@@ -1743,6 +1743,94 @@ size_t server_init_process(void)
 }
 
 
+#ifdef __PS4_WINE__
+extern int ps4_is_web_helper( const char *image );
+extern int ps4_is_game_image( const char *image );
+
+/* the file name (ASCII, '?' for the rest) at the end of a Windows path */
+static void ps4_ascii_name( const WCHAR *str, USHORT bytes, char *out, size_t size )
+{
+    unsigned int len = bytes / sizeof(WCHAR), start = 0, i, n = 0;
+
+    for (i = 0; i < len; i++)
+        if (str[i] == '\\' || str[i] == '/') start = i + 1;
+    for (i = start; i < len && n < size - 1; i++)
+        out[n++] = str[i] < 0x80 ? (char)str[i] : '?';
+    out[n] = 0;
+}
+
+/* whether a game runs (a process other than this one that ps4_is_game_image takes for one): its name */
+static BOOL ps4_game_running( char *game, size_t size )
+{
+    const HANDLE self = NtCurrentTeb()->ClientId.UniqueProcess;
+    ULONG len = 0x20000, offset = 0;
+    BOOL found = FALSE;
+    char *buf, name[64];
+    NTSTATUS status;
+
+    for (;;)
+    {
+        if (!(buf = malloc( len ))) return FALSE;
+        status = NtQuerySystemInformation( SystemProcessInformation, buf, len, NULL );
+        if (status != STATUS_INFO_LENGTH_MISMATCH || len >= (16u << 20)) break;
+        free( buf );
+        len *= 2;
+    }
+    if (!status)
+    {
+        for (;;)
+        {
+            const SYSTEM_PROCESS_INFORMATION *spi = (const SYSTEM_PROCESS_INFORMATION *)(buf + offset);
+
+            if (spi->UniqueProcessId != self && spi->ProcessName.Buffer)
+            {
+                ps4_ascii_name( spi->ProcessName.Buffer, spi->ProcessName.Length, name, sizeof(name) );
+                if (ps4_is_game_image( name ))
+                {
+                    snprintf( game, size, "%s", name );
+                    found = TRUE;
+                    break;
+                }
+            }
+            if (!spi->NextEntryOffset) break;
+            offset += spi->NextEntryOffset;
+        }
+    }
+    free( buf );
+    return found;
+}
+
+/* WinePS4 (v01.27): a launcher's web helper (Steam's, Epic's: port/ps4_spawn_desk.c's list) that starts while a
+ * game runs waits here until no game runs: its process has started (its launcher's CreateProcess has
+ * returned), and none of its DLLs is loaded yet. Under Bully (v01.25) the memory guard ended Steam's web
+ * helper when the app's memory ran low, Steam started it again at once, it loaded Steam's whole window again
+ * (900 MiB in 30-40 s; wineserver 25-47% of a core in create_mapping calls of 12-20 ms each, which every
+ * program's requests waited behind) and was ended again 30 s later, ten times: the game's frames and sound
+ * stuttered each time. Steam's window comes back when the game ends. Settings > Apps > Launchers' windows
+ * wait during games (WINEPS4_WEB_HELPER_WAIT=0: off). */
+static void ps4_web_helper_wait(void)
+{
+    const char *setting = getenv( "WINEPS4_WEB_HELPER_WAIT" );
+    const UNICODE_STRING *image = peb->ProcessParameters ? &peb->ProcessParameters->ImagePathName : NULL;
+    char self[64], game[64];
+    LARGE_INTEGER delay;
+    unsigned int waited = 0;
+
+    if ((setting && !strcmp( setting, "0" )) || !image || !image->Buffer) return;
+    ps4_ascii_name( image->Buffer, image->Length, self, sizeof(self) );
+    if (!ps4_is_web_helper( self ) || !ps4_game_running( game, sizeof(game) )) return;
+    MESSAGE( "wineps4: process %d: %s waits while %s runs (a game): its launcher's window comes back when the "
+             "game ends (Settings > Apps > Launchers' windows wait during games)\n", (int)getpid(), self, game );
+    delay.QuadPart = -10000000;  /* 1 s */
+    do
+    {
+        NtDelayExecution( FALSE, &delay );
+        waited++;
+    } while (ps4_game_running( game, sizeof(game) ));
+    MESSAGE( "wineps4: process %d: %s goes on: no game runs (it waited %u s)\n", (int)getpid(), self, waited );
+}
+#endif
+
 /***********************************************************************
  *           server_init_process_done
  */
@@ -1783,6 +1871,9 @@ void server_init_process_done(void)
     SERVER_END_REQ;
 
     assert( !status );
+#ifdef __PS4_WINE__
+    ps4_web_helper_wait();
+#endif
     signal_start_thread( main_image_info.TransferAddress, peb, suspend, NtCurrentTeb() );
 }
 
