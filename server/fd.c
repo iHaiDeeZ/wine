@@ -178,6 +178,9 @@ struct fd
     unsigned int         parked :1;   /* closed for the app's file budget, opened again when next used */
     unsigned int         in_lru :1;   /* in park_lru (open, and could be parked) */
     unsigned int         is_dup :1;   /* made by dup_fd_object: shares its file pointer with others */
+    unsigned int         pinned :1;   /* a hot file: the programs keep it in their fd cache, never parked */
+    unsigned int         asks;        /* get_handle_fd calls close together (fd_pin) */
+    unsigned int         ask_seq;     /* (the request of the last one) */
     unsigned int         last_used;   /* the request that last used it (ps4_request_seq) */
     struct thread       *pin_thread;  /* lent to this thread (get_handle_fd) until its next request */
     unsigned int         pin_requests;/* (that thread's requests when it was lent) */
@@ -192,6 +195,7 @@ static struct object *fd_get_sync( struct object *obj );
 static void fd_destroy( struct object *obj );
 #ifdef __PS4_WINE__
 static void park_untrack( struct fd *fd );  /* (the PS4's file budget, below) */
+static unsigned int park_pinned;            /* (hot files, below) */
 static void park_touch( struct fd *fd );
 static int unpark_fd( struct fd *fd );
 static void release_direct_memory( struct fd *fd );  /* (sections in direct memory, below) */
@@ -1703,6 +1707,7 @@ static void fd_destroy( struct object *obj )
     if (fd->completion) release_object( fd->completion );
 #ifdef __PS4_WINE__
     park_untrack( fd );
+    if (fd->pinned) park_pinned--;
     if (fd->pin_thread) release_object( fd->pin_thread );
     release_direct_memory( fd );
 #endif
@@ -1822,9 +1827,22 @@ static inline void unmount_fd( struct fd *fd )
 #define PARK_HIGH 128
 #define PARK_LOW  100
 
+/* Hot files (v01.25): a file a program asks for again and again (Bully's main thread: ~17000
+ * get_handle_fd a second, a short read each, 97% of its time waiting on wineserver) is given to it to
+ * keep in its fd cache, as upstream Wine does with every file, and is never parked. The PS4 counts the
+ * files opened, not the descriptors (a descriptor passed over a socket shares its open file: measured
+ * by prospero-win on the PS5 and OrbisDesk on the PS4), so the program's copy costs nothing more. Hot
+ * files count in PARK_HIGH, so the files open stay as many as before. WINEPS4_HOT_FILES=0: none, =N: N
+ * at most (64 at most, 32 by default). */
+#define PIN_ASKS     32    /* asks, each within PIN_GAP requests of the one before */
+#define PIN_GAP      1000
+#define PIN_DEFAULT  32
+#define PIN_LIMIT    64
+
 unsigned int ps4_request_seq;                          /* counts the requests (call_req_handler) */
 static struct list park_lru = LIST_INIT( park_lru );   /* parkable fds that are open, most recently used first */
 static unsigned int park_open, park_count, reopen_count, reopen_failures, park_next_log = 1;
+static unsigned int park_pinned, pin_count, pin_max = ~0u;
 
 /* for port/ps4_wine_dirs.c's census: open, parked so far, opened again, failed */
 void ps4_park_stats( unsigned int stats[4] )
@@ -1839,7 +1857,8 @@ static void park_init( struct fd *fd )
 {
     fd->unix_flags = -1;
     fd->park_pos = 0;
-    fd->parked = fd->in_lru = fd->is_dup = 0;
+    fd->parked = fd->in_lru = fd->is_dup = fd->pinned = 0;
+    fd->asks = fd->ask_seq = 0;
     fd->last_used = 0;
     fd->pin_thread = NULL;
     fd->pin_requests = 0;
@@ -1923,8 +1942,8 @@ static void park_files( unsigned int keep )
     }
     if (park_count >= park_next_log)
     {
-        fprintf( stderr, "wineps4: files: %u parked, %u opened again (%u failed), %u open now\n",
-                 park_count, reopen_count, reopen_failures, park_open );
+        fprintf( stderr, "wineps4: files: %u parked, %u opened again (%u failed), %u open now, %u hot ones kept by the programs\n",
+                 park_count, reopen_count, reopen_failures, park_open, park_pinned );
         park_next_log = park_count < 1000 ? park_count + 100 : park_count + 2000;
     }
 }
@@ -1960,7 +1979,40 @@ static void park_track( struct fd *fd, int unix_flags )
         fd->in_lru = 1;
         park_open++;
     }
-    if (park_open > PARK_HIGH) park_files( PARK_LOW );
+    if (park_open + park_pinned > PARK_HIGH) park_files( PARK_LOW - park_pinned );
+}
+
+static unsigned int hot_files_max( void )
+{
+    if (pin_max == ~0u)
+    {
+        const char *env = getenv( "WINEPS4_HOT_FILES" );
+
+        pin_max = PIN_DEFAULT;
+        if (env && *env) pin_max = strtoul( env, NULL, 10 );
+        if (pin_max > PIN_LIMIT) pin_max = PIN_LIMIT;
+        fprintf( stderr, "wineps4: files: up to %u hot files kept open in the programs (WINEPS4_HOT_FILES)\n", pin_max );
+    }
+    return pin_max;
+}
+
+/* get_handle_fd of a parkable file: may the program keep it in its fd cache from now on? */
+static int fd_pin( struct fd *fd )
+{
+    if (fd->pinned) return 1;
+    if (!fd->cacheable || fd->is_dup || !fd->in_lru || fd->parked || fd->unix_fd == -1) return 0;
+    if (ps4_request_seq - fd->ask_seq > PIN_GAP) fd->asks = 0;
+    fd->ask_seq = ps4_request_seq;
+    if (++fd->asks < PIN_ASKS) return 0;
+    if (park_pinned >= hot_files_max()) return 0;
+    if (fd->fd_ops->get_fd_type( fd ) != FD_TYPE_FILE) return 0;
+    park_untrack( fd );
+    fd->pinned = 1;
+    park_pinned++;
+    if (++pin_count <= 20 || !(pin_count % 100))
+        fprintf( stderr, "wineps4: files: a hot file kept open in the programs (%u now, %u so far): %s\n",
+                 park_pinned, pin_count, fd->unix_name ? fd->unix_name : "?" );
+    return 1;
 }
 
 /* a parked fd opened again: 0 (the error set) when its name has another file now, or none */
@@ -3536,7 +3588,7 @@ DECL_HANDLER(get_handle_fd)
         int unix_fd = get_unix_fd( fd );
         reply->cacheable = fd->cacheable;
 #ifdef __PS4_WINE__
-        if (unix_fd != -1 && fd->unix_flags != -1)  /* lent: see park_files */
+        if (unix_fd != -1 && fd->unix_flags != -1 && !fd_pin( fd ))  /* lent: see park_files; hot: fd_pin */
         {
             reply->cacheable = 0;
             if (fd->pin_thread) release_object( fd->pin_thread );
