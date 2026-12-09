@@ -776,6 +776,14 @@ uint8_t FAudio_PlatformSwitchOn(const char *name)
 	return !(len == 1 && value[0] == '0');
 }
 
+/* WinePS4: one line into wine.log (OutputDebugString lines are dropped unless
+ * WINEDEBUG asks for them) */
+extern int __cdecl __wine_dbg_output(const char *str);
+void FAudio_PlatformLogLine(const char *msg)
+{
+	__wine_dbg_output(msg);
+}
+
 uint64_t FAudio_PlatformGetThreadID(void)
 {
 	return GetCurrentThreadId();

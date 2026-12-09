@@ -567,6 +567,7 @@ struct FACTWaveBank
 	uint8_t *packetBuffer;
 	uint32_t packetBufferLen;
 	void* io;
+	uint32_t ioOffset; /* WinePS4: where a streaming bank starts in its file */
 };
 
 struct FACTWave

@@ -829,6 +829,7 @@ void FAudio_PlatformSetEvent(void *event);
 void FAudio_PlatformWaitEvent(void *event);
 void FAudio_PlatformDestroyEvent(void *event);
 uint8_t FAudio_PlatformSwitchOn(const char *name);
+void FAudio_PlatformLogLine(const char *msg);
 
 /* Time */
 

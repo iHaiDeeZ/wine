@@ -1971,7 +1971,7 @@ int32_t FACT_INTERNAL_PrefetchThread(void* enginePtr)
 				engine->pReadFile,
 				engine->pGetOverlappedResult,
 				wave->parentBank->io,
-				offset,
+				wave->parentBank->ioOffset + offset,
 				wave->parentBank->packetSize,
 				&engine->prefetchPacketBuffer,
 				&engine->prefetchPacketBufferLen,
@@ -2059,7 +2059,7 @@ void FACT_INTERNAL_OnBufferEnd(FAudioVoiceCallback *callback, void* pContext)
 		c->wave->parentBank->parentEngine->pReadFile,
 		c->wave->parentBank->parentEngine->pGetOverlappedResult,
 		c->wave->parentBank->io,
-		c->wave->streamOffset,
+		c->wave->parentBank->ioOffset + c->wave->streamOffset,
 		c->wave->parentBank->packetSize,
 		&c->wave->parentBank->packetBuffer,
 		&c->wave->parentBank->packetBufferLen,
@@ -3340,6 +3340,12 @@ uint32_t FACT_INTERNAL_ParseWaveBank(
 	wb->waveLock = FAudio_PlatformCreateMutex();
 	wb->packetSize = packetSize;
 	wb->io = io;
+	/* WinePS4 (v01.29): a streaming bank can start anywhere in its file (Bully keeps 263
+	 * music banks in one Music.bin, its speech in one Speech.bin); its entries count from the
+	 * bank's start, as its header reads above do, so its waves are read from offset + theirs.
+	 * Before, they were read from the file's start: other data played as sound (Bully's music,
+	 * speech and ambience were noise, Wine bug 49696). */
+	wb->ioOffset = (isStreaming && FAudio_PlatformSwitchOn("WINEPS4_XACT_BANK_OFFSET")) ? offset : 0;
 	wb->notifyOnDestroy = false;
 	wb->usercontext = NULL;
 
@@ -3361,6 +3367,21 @@ uint32_t FACT_INTERNAL_ParseWaveBank(
 	memsize = FAudio_strlen(wbinfo.szBankName) + 1;
 	wb->name = (char*) pEngine->pMalloc(memsize);
 	FAudio_memcpy(wb->name, wbinfo.szBankName, memsize);
+	if (isStreaming && offset != 0 && FAudio_PlatformSwitchOn("WINEPS4_AUDIO_LOG"))
+	{
+		static uint32_t logged;
+		char msg[256];
+		if (logged < 6)
+		{
+			FAudio_snprintf(msg, sizeof(msg),
+				"wineps4: XACT: streaming wave bank %s starts at %u in its file: its waves are read %s%s\n",
+				wb->name, offset,
+				wb->ioOffset ? "from there" : "from the file's start (Sound: XACT banks read where they start is off)",
+				logged == 5 ? " (the last such line)" : "");
+			FAudio_PlatformLogLine(msg);
+		}
+		logged += 1;
+	}
 	memsize = sizeof(FACTWaveBankEntry) * wbinfo.dwEntryCount;
 	wb->entries = (FACTWaveBankEntry*) pEngine->pMalloc(memsize);
 	FAudio_zero(wb->entries, memsize);
