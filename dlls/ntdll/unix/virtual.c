@@ -3893,6 +3893,18 @@ void virtual_get_system_info( SYSTEM_BASIC_INFORMATION *info, BOOL wow64 )
 #else
     info->MmHighestPhysicalPage = 0x7fffffff / page_size;
 #endif
+#ifdef __PS4__
+    {
+        /* WinePS4: sysconf gives 636 MiB here, not the app's memory (which GlobalMemoryStatusEx's free
+         * figure comes from, get_performance_info). A game's process can be told its own total,
+         * WINEPS4_PHYS_MB: the launcher sets it for GTA IV, whose video memory is half of it (wined3d's
+         * shared memory, as Wine's DXGI reports it). */
+        const char *mb = getenv( "WINEPS4_PHYS_MB" );
+        const long long n = mb ? atoll( mb ) : 0;
+
+        if (n > 0 && n <= 65536) info->MmHighestPhysicalPage = max( 1, (ULONG64)n * 1024 * 1024 / page_size );
+    }
+#endif
 
     info->unknown                 = 0;
     info->KeMaximumIncrement      = 0;  /* FIXME */
