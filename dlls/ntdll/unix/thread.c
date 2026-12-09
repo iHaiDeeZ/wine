@@ -1170,6 +1170,9 @@ static void start_thread( TEB *teb )
 
     thread_data->syscall_table = KeServiceDescriptorTable;
     thread_data->syscall_trace = TRACE_ON(syscall);
+#ifdef __PS4__
+    if (ps4_syscall_profile_on()) thread_data->syscall_trace = 1;  /* (WinePS4's syscall profile) */
+#endif
     thread_data->pthread_id = pthread_self();
     pthread_setspecific( teb_key, teb );
     server_init_thread( thread_data->start, &suspend );

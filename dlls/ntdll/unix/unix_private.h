@@ -192,6 +192,9 @@ extern SIZE_T startup_info_size;
 extern BOOL is_prefix_bootstrap;
 extern int main_argc;
 extern char **main_argv;
+#ifdef __PS4__
+extern int ps4_syscall_profile_on(void);
+#endif
 extern WCHAR **main_wargv;
 extern const WCHAR system_dir[];
 extern unsigned int supported_machines_count;

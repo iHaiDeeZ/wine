@@ -1856,6 +1856,9 @@ void server_init_process_done(void)
     signal_init_process();
     thread_data->syscall_table = KeServiceDescriptorTable;
     thread_data->syscall_trace = TRACE_ON(syscall);
+#ifdef __PS4__
+    if (ps4_syscall_profile_on()) thread_data->syscall_trace = 1;  /* (WinePS4's syscall profile) */
+#endif
 
     /* always send the native TEB */
     if (!(teb = NtCurrentTeb64())) teb = NtCurrentTeb();

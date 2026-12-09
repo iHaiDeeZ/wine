@@ -3895,14 +3895,19 @@ void virtual_get_system_info( SYSTEM_BASIC_INFORMATION *info, BOOL wow64 )
 #endif
 #ifdef __PS4__
     {
-        /* WinePS4: sysconf gives 636 MiB here, not the app's memory (which GlobalMemoryStatusEx's free
-         * figure comes from, get_performance_info). A game's process can be told its own total,
-         * WINEPS4_PHYS_MB: the launcher sets it for GTA IV, whose video memory is half of it (wined3d's
-         * shared memory, as Wine's DXGI reports it). */
-        const char *mb = getenv( "WINEPS4_PHYS_MB" );
+        /* WinePS4: sysconf gives 636 MiB here, less than GlobalMemoryStatusEx says is free (the app's
+         * direct memory, get_performance_info). Programs are told the app's direct memory (v01.36;
+         * WINEPS4_REAL_RAM=0: sysconf's, as before, which the launcher keeps for Chromium programs), and a
+         * process can be told its own total, WINEPS4_PHYS_MB: the launcher sets 4096 for GTA IV, whose
+         * video memory is half of it (wined3d's shared memory, as Wine's DXGI reports it). */
+        extern unsigned long long ps4_vm_memory_total( void );
+        const char *mb = getenv( "WINEPS4_PHYS_MB" ), *real = getenv( "WINEPS4_REAL_RAM" );
         const long long n = mb ? atoll( mb ) : 0;
+        ULONG64 total = 0;
 
-        if (n > 0 && n <= 65536) info->MmHighestPhysicalPage = max( 1, (ULONG64)n * 1024 * 1024 / page_size );
+        if (n > 0 && n <= 65536) total = (ULONG64)n * 1024 * 1024;
+        else if (!real || strcmp( real, "0" )) total = ps4_vm_memory_total();
+        if (total) info->MmHighestPhysicalPage = max( 1, total / page_size );
     }
 #endif
 

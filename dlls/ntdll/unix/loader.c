@@ -651,10 +651,107 @@ BOOLEAN KeAddSystemServiceTable( ULONG_PTR *funcs, ULONG_PTR *counters, ULONG li
     return TRUE;
 }
 
+#ifdef __PS4__
+/* WinePS4 (v01.36): Settings > Diagnostics > Syscall profile (WINEPS4_SYSCALL_PROFILE=1). Every thread takes the
+ * dispatcher's trace path (thread_data->syscall_trace) and each crossing into the Unix side is counted here by
+ * its syscall; every 10 s the busiest are written to wine.log for the process. What the 32-bit fast paths in
+ * wow64.dll meet themselves never comes here: these are the crossings left. +syscall tracing still prints. */
+#include <time.h>
+static int ps4_sc_profile = -1;
+static LONG ps4_sc_counts[2][4096];
+static LONG ps4_sc_calls, ps4_sc_busy;
+static ULONGLONG ps4_sc_since;
+
+int ps4_syscall_profile_on(void)
+{
+    if (ps4_sc_profile < 0)
+    {
+        const char *env = getenv( "WINEPS4_SYSCALL_PROFILE" );
+        ps4_sc_profile = env && !strcmp( env, "1" );
+    }
+    return ps4_sc_profile;
+}
+
+static ULONGLONG ps4_sc_now(void)
+{
+    struct timespec ts;
+    clock_gettime( CLOCK_MONOTONIC, &ts );
+    return (ULONGLONG)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void ps4_sc_report( ULONGLONG now )
+{
+    static const char *idx_names[2] = { "", "win32u " };
+    const char *program = main_argv && main_argv[1] ? main_argv[1] : "?", *p;
+    UINT top_idx[14], top_num[14], i, j, k, n = 0;
+    LONG top_count[14], total = 0;
+    char line[2048];
+    size_t len;
+    double secs = (now - ps4_sc_since) / 1000.0;
+
+    for (p = program; *p; p++) if (*p == '/' || *p == '\\') program = p + 1;
+    for (i = 0; i < 2; i++)
+        for (j = 0; j < 4096; j++)
+        {
+            LONG c = InterlockedExchange( &ps4_sc_counts[i][j], 0 );
+            if (!c) continue;
+            total += c;
+            for (k = n; k > 0 && top_count[k - 1] < c; k--)
+                if (k < 14) { top_count[k] = top_count[k - 1]; top_idx[k] = top_idx[k - 1]; top_num[k] = top_num[k - 1]; }
+            if (k < 14)
+            {
+                top_count[k] = c; top_idx[k] = i; top_num[k] = j;
+                if (n < 14) n++;
+            }
+        }
+    if (secs <= 0) secs = 1;
+    len = snprintf( line, sizeof(line), "wineps4: syscall profile of %s (pid %d), the last %.0f s: %d crossings (%.0f/s):",
+                    program, (int)getpid(), secs, (int)total, total / secs );
+    for (k = 0; k < n && len < sizeof(line) - 80; k++)
+    {
+        const char **names = syscall_names[top_idx[k]];
+        if (names && names[top_num[k]])
+            len += snprintf( line + len, sizeof(line) - len, " %s%s %.0f/s", idx_names[top_idx[k]], names[top_num[k]],
+                             top_count[k] / secs );
+        else
+            len += snprintf( line + len, sizeof(line) - len, " %s%04x %.0f/s", idx_names[top_idx[k]], top_num[k],
+                             top_count[k] / secs );
+    }
+    fprintf( stderr, "%s\n", line );
+}
+
+static void ps4_sc_count( UINT id )
+{
+    UINT idx = (id >> 12) & 3;
+
+    if (idx < 2) InterlockedIncrement( &ps4_sc_counts[idx][id & 0xfff] );
+    if (!(InterlockedIncrement( &ps4_sc_calls ) & 255))
+    {
+        ULONGLONG now = ps4_sc_now();
+
+        if (!ps4_sc_since) ps4_sc_since = now;
+        else if (now - ps4_sc_since >= 10000 && !InterlockedExchange( &ps4_sc_busy, 1 ))
+        {
+            ps4_sc_report( now );
+            ps4_sc_since = now;
+            InterlockedExchange( &ps4_sc_busy, 0 );
+        }
+    }
+}
+#endif
+
 void trace_syscall( UINT id, ULONG_PTR *args, ULONG len )
 {
     UINT idx = (id >> 12) & 3, num = id & 0xfff;
     const char **names = syscall_names[idx];
+
+#ifdef __PS4__
+    if (ps4_syscall_profile_on())
+    {
+        ps4_sc_count( id );
+        if (!TRACE_ON(syscall)) return;
+    }
+#endif
 
     if (names && names[num])
         TRACE_(syscall)( "\1SysCall  %s(", names[num] );
@@ -674,6 +771,10 @@ void trace_sysret( UINT id, ULONG_PTR retval )
 {
     UINT idx = (id >> 12) & 3, num = id & 0xfff;
     const char **names = syscall_names[idx];
+
+#ifdef __PS4__
+    if (!TRACE_ON(syscall)) return;  /* (the syscall profile's: it counts calls only) */
+#endif
 
     if (names && names[num])
         TRACE_(syscall)( "\1SysRet   %s() retval=%08lx\n", names[num], retval );
