@@ -26,6 +26,8 @@
 
 #include <stdarg.h>
 #include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
 #include <assert.h>
 
 #include <pthread.h>
@@ -169,6 +171,9 @@ struct buffer
     void *host_ptr;
     void *map_ptr;
     size_t copy_length;
+#ifdef __PS4__
+    BOOL copy_flushed;                          /* WinePS4: copy only the flushed ranges out */
+#endif
     void *vm_ptr;
     SIZE_T vm_size;
     BOOL pinned;
@@ -2387,6 +2392,25 @@ static struct buffer *get_target_buffer( TEB *teb, GLenum target )
     return name ? get_named_buffer( teb, name ) : NULL;
 }
 
+#ifdef __PS4__
+/* WinePS4 (v01.42): wined3d without buffer storage maps a whole buffer (write, explicit flush) for each
+ * lock; the wow64 copy read all of it from GPU memory and wrote all of it back (Ultimate Spider-Man:
+ * one frame in 4.3 s). A write-only map with GL_MAP_FLUSH_EXPLICIT_BIT gets nothing copied in and only
+ * its flushed ranges copied out, as the GL spec allows. WINEPS4_GL_LITE_MAPS=0: Wine's full copies. */
+static BOOL lite_maps(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *v = getenv( "WINEPS4_GL_LITE_MAPS" );
+        on = !v || strcmp( v, "0" );
+        fprintf( stderr, "wineps4: opengl: 32-bit buffer maps copy %s\n",
+                 on ? "only what they must (write-only maps: the flushed ranges)" : "whole ranges (Wine's way)" );
+    }
+    return on;
+}
+#endif
+
 static BOOL use_driver_buffer_map( struct buffer *buffer )
 {
     return !buffer || (!buffer->vk_memory && !buffer->pinned);
@@ -2423,6 +2447,13 @@ static void flush_buffer( TEB *teb, struct buffer *buffer, size_t offset, size_t
     };
     VkResult vr;
 
+#ifdef __PS4__
+    if (buffer->copy_flushed && buffer->map_ptr && buffer->host_ptr)
+    {
+        memcpy( (char *)buffer->host_ptr + offset, (char *)buffer->map_ptr + offset, length );
+        return;
+    }
+#endif
     if (!buffer->vk_memory) return;
 
     vr = buffer->vk_device->p_vkFlushMappedMemoryRanges( buffer->vk_device->vk_device, 1, &memory_range );
@@ -2640,6 +2671,17 @@ static void *wow64_map_buffer( TEB *teb, struct buffer *buffer, GLenum target, G
     if (!buffer_vm_alloc( teb, buffer, length + (offset & 0xf) )) goto unmap;
     buffer->map_ptr = (char *)buffer->vm_ptr + (offset & 0xf);
     buffer->copy_length = (access & GL_MAP_WRITE_BIT) ? length : 0;
+#ifdef __PS4__
+    buffer->copy_flushed = FALSE;
+    if ((access & GL_MAP_WRITE_BIT) && (access & GL_MAP_FLUSH_EXPLICIT_BIT) && !(access & GL_MAP_READ_BIT)
+        && lite_maps())
+    {
+        buffer->copy_length = 0;
+        buffer->copy_flushed = TRUE;
+        TRACE( "returning write-only copy buffer %p (flushed ranges copied out)\n", buffer->map_ptr );
+        return buffer->map_ptr;
+    }
+#endif
     if (!(access & (GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT)))
     {
         static int once;
@@ -2890,6 +2932,9 @@ static BOOL wow64_unmap_buffer( TEB *teb, struct buffer *buffer )
         buffer->copy_length = 0;
     }
 
+#ifdef __PS4__
+    buffer->copy_flushed = FALSE;
+#endif
     buffer->host_ptr = buffer->map_ptr = NULL;
     return TRUE;
 }
