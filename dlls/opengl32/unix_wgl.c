@@ -1044,6 +1044,16 @@ static BOOL initialize_vk_device( TEB *teb, struct context *ctx )
     static PFN_vkGetPhysicalDeviceProperties2KHR p_vkGetPhysicalDeviceProperties2KHR;
 
     if (ctx->buffers->vk_device) return TRUE; /* already initialized */
+#ifdef __PS4__
+    /* WinePS4 (v01.39): the PS4's Vulkan driver can't export memory as a file descriptor (vkGetMemoryFdKHR
+     * fails), so 32-bit programs' persistent maps can't be made this way: say no, and GL_ARB_buffer_storage
+     * is hidden from them (wined3d then maps buffers the ordinary way; Ultimate Spider-Man crashed on its
+     * failed persistent map). WINEPS4_GL_BUFFER_STORAGE=1: try it anyway. */
+    {
+        const char *try_it = getenv( "WINEPS4_GL_BUFFER_STORAGE" );
+        if (!try_it || strcmp( try_it, "1" )) return FALSE;
+    }
+#endif
     if (!is_extension_supported( ctx, "GL_EXT_memory_object_fd" ))
     {
         TRACE( "GL_EXT_memory_object_fd is not supported\n" );
