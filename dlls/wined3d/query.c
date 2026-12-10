@@ -204,8 +204,19 @@ enum wined3d_fence_result wined3d_fence_test(const struct wined3d_fence *fence,
 
     if (gl_info->supported[ARB_SYNC])
     {
-        GLenum gl_ret = GL_EXTCALL(glClientWaitSync(fence->object.sync,
-                (flags & WINED3DGETDATA_FLUSH) ? GL_SYNC_FLUSH_COMMANDS_BIT : 0, 0));
+        /* WinePS4 (v01.41): zink sends GL's commands to the GPU only when something flushes them: a game
+         * polling an event query without D3DGETDATA_FLUSH (Ultimate Spider-Man's loading screen) waited
+         * 4.3 s a frame. The test flushes every time (WINEPS4_WINED3D_FENCE_FLUSH=0: as Wine does). */
+        static int flush_always = -1;
+        GLenum gl_ret;
+        if (flush_always < 0)
+        {
+            char v[8];
+            DWORD n = GetEnvironmentVariableA("WINEPS4_WINED3D_FENCE_FLUSH", v, sizeof(v));
+            flush_always = !(n == 1 && v[0] == '0');
+        }
+        gl_ret = GL_EXTCALL(glClientWaitSync(fence->object.sync,
+                (flush_always || (flags & WINED3DGETDATA_FLUSH)) ? GL_SYNC_FLUSH_COMMANDS_BIT : 0, 0));
         checkGLcall("glClientWaitSync");
 
         switch (gl_ret)
