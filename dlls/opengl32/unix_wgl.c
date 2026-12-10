@@ -1315,7 +1315,16 @@ static void make_context_current( TEB *teb, const struct opengl_funcs *funcs, HD
     ctx->extension_count = count;
 
     if (is_win64 && ctx->buffers && !initialize_vk_device( teb, ctx )
+#ifdef __PS4__
+        /* WinePS4 (v01.40): nor pinned memory: the PS4's driver can't make program memory a GPU buffer
+         * (zink's host-pointer import fails), wined3d's 64 MiB buffer came back empty and every texture
+         * upload through it failed (a black screen). WINEPS4_GL_BUFFER_STORAGE=1: both as before. */
+        && !(ctx->use_pinned_memory = getenv( "WINEPS4_GL_BUFFER_STORAGE" ) &&
+                                      !strcmp( getenv( "WINEPS4_GL_BUFFER_STORAGE" ), "1" ) &&
+                                      is_extension_supported( ctx, "GL_AMD_pinned_memory" )))
+#else
         && !(ctx->use_pinned_memory = is_extension_supported( ctx, "GL_AMD_pinned_memory" )))
+#endif
     {
         if (ctx->major_version > 4 || (ctx->major_version == 4 && ctx->minor_version > 3))
         {
