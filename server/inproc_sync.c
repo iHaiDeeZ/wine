@@ -37,6 +37,9 @@
 #ifdef HAVE_LINUX_NTSYNC_H
 # include <linux/ntsync.h>
 #endif
+#ifndef NTSYNC_IOCTL
+# define NTSYNC_IOCTL ioctl  /* (the PS4 build has its own: port/include/ps4_wine_compat.h) */
+#endif
 
 #ifdef NTSYNC_IOC_EVENT_READ
 

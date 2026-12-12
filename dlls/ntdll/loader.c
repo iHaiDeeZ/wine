@@ -3298,6 +3298,119 @@ static WCHAR *steam_api_redirect( const WCHAR *libname )
 
 
 /***********************************************************************
+ *	ps4_in_system_dir
+ *
+ * WinePS4: whether an NT or DOS path names a file right in C:\windows\system32 or syswow64.
+ */
+static BOOL ps4_in_system_dir( const WCHAR *path )
+{
+    static const WCHAR *const dirs[] = { L"C:\\windows\\system32\\", L"C:\\windows\\syswow64\\" };
+    unsigned int i;
+
+    if (!wcsncmp( path, L"\\??\\", 4 )) path += 4;
+    for (i = 0; i < ARRAY_SIZE(dirs); i++)
+    {
+        const SIZE_T len = wcslen( dirs[i] );
+
+        if (!wcsnicmp( path, dirs[i], len ) && !wcschr( path + len, '\\' ) && !wcschr( path + len, '/' )) return TRUE;
+    }
+    return FALSE;
+}
+
+
+/***********************************************************************
+ *	ps4_replace_system_dll
+ *
+ * WinePS4 (v01.46): WINEPS4_DLL_FILES ("Z:\data\WinePS4\d3d\dxvk-2.7.1\x64\d3d9.dll;..."), which the app puts
+ * together as a program starts (port/ps4_main.c dll_files_environment) from the desktop's choices: another
+ * DXVK or VKD3D-Proton downloaded on the console, and DLLs of the user's. Each file stands in for the system's
+ * copy of a DLL of its name: where a search by name ended in system32 or syswow64 or found nothing, or a path
+ * into those folders was given (a DLL that wraps the system's, a LoadLibraryEx limited to system32). A copy
+ * the search found anywhere else (next to the program) stays. The first listed file of the process's
+ * bitness is taken (both a 64-bit and a 32-bit one can be listed). nt_name, the mapping and the rest are
+ * the found file's afterwards.
+ */
+static void ps4_replace_system_dll( const WCHAR *libname, UNICODE_STRING *nt_name, WINE_MODREF **pwm, HANDLE *mapping,
+                                    SECTION_IMAGE_INFORMATION *image_info, struct file_id *id, NTSTATUS *status )
+{
+    static WCHAR *list;  /* (the variable's value, read once; NULL when it has none) */
+    static BOOL list_read;
+    const WCHAR *base = libname, *p, *entry, *end, *entry_base;
+    SIZE_T base_len, entry_len, base_len_ext;
+    BOOL add_ext;
+
+    if (!list_read)
+    {
+        UNICODE_STRING env = RTL_CONSTANT_STRING( L"WINEPS4_DLL_FILES" ), value = { 0, 0, NULL };
+
+        list_read = TRUE;
+        if (RtlQueryEnvironmentVariable_U( NULL, &env, &value ) == STATUS_BUFFER_TOO_SMALL && value.Length &&
+            (value.Buffer = RtlAllocateHeap( GetProcessHeap(), 0, value.Length + sizeof(WCHAR) )))
+        {
+            value.MaximumLength = value.Length + sizeof(WCHAR);
+            if (!RtlQueryEnvironmentVariable_U( NULL, &env, &value ))
+            {
+                value.Buffer[value.Length / sizeof(WCHAR)] = 0;
+                list = value.Buffer;
+            }
+            else RtlFreeHeap( GetProcessHeap(), 0, value.Buffer );
+        }
+    }
+    if (!list || *pwm) return;
+    if (nt_name->Buffer ? !ps4_in_system_dir( nt_name->Buffer )
+                        : (*status != STATUS_DLL_NOT_FOUND && *status != STATUS_NOT_SUPPORTED)) return;
+
+    for (p = libname; *p; p++) if (*p == '\\' || *p == '/') base = p + 1;
+    base_len = wcslen( base );
+    add_ext = !wcschr( base, '.' );  /* ("d3d9" is d3d9.dll) */
+    base_len_ext = base_len + (add_ext ? 4 : 0);
+
+    for (entry = list; *entry; entry = *end ? end + 1 : end)
+    {
+        UNICODE_STRING new_name = { 0, 0, NULL };
+        WINE_MODREF *new_wm = NULL;
+        HANDLE new_mapping = 0;
+        SECTION_IMAGE_INFORMATION new_info;
+        struct file_id new_id;
+        WCHAR *full;
+        NTSTATUS st;
+
+        for (end = entry; *end && *end != ';'; end++) ;
+        entry_len = end - entry;
+        for (entry_base = end; entry_base > entry && entry_base[-1] != '\\' && entry_base[-1] != '/'; entry_base--) ;
+        if ((SIZE_T)(end - entry_base) != base_len_ext || wcsnicmp( entry_base, base, base_len )) continue;
+        if (add_ext && wcsnicmp( entry_base + base_len, L".dll", 4 )) continue;
+
+        if (!(full = RtlAllocateHeap( GetProcessHeap(), 0, (entry_len + 1) * sizeof(WCHAR) ))) return;
+        memcpy( full, entry, entry_len * sizeof(WCHAR) );
+        full[entry_len] = 0;
+        st = RtlDosPathNameToNtPathName_U_WithStatus( full, &new_name, NULL, NULL );
+        if (!st) st = open_dll_file( &new_name, &new_wm, &new_mapping, &new_info, &new_id );
+        if (st == STATUS_SUCCESS)
+        {
+            if (*mapping) NtClose( *mapping );
+            RtlFreeUnicodeString( nt_name );
+            *nt_name = new_name;
+            *pwm = new_wm;
+            *mapping = new_mapping;
+            if (!new_wm)
+            {
+                *image_info = new_info;
+                *id = new_id;
+                MESSAGE( "wineps4: %s from %s\n", debugstr_w(base), debugstr_w(full) );
+            }
+            *status = STATUS_SUCCESS;
+            RtlFreeHeap( GetProcessHeap(), 0, full );
+            return;
+        }
+        if (new_mapping) NtClose( new_mapping );
+        RtlFreeUnicodeString( &new_name );
+        RtlFreeHeap( GetProcessHeap(), 0, full );  /* (another bitness, or not there: the next) */
+    }
+}
+
+
+/***********************************************************************
  *	find_dll_file
  *
  * Find the file (or already loaded module) for a given dll name.
@@ -3356,6 +3469,8 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
     }
     else if (!(status = RtlDosPathNameToNtPathName_U_WithStatus( libname, nt_name, NULL, NULL )))
         status = open_dll_file( nt_name, pwm, mapping, image_info, id );
+
+    ps4_replace_system_dll( libname, nt_name, pwm, mapping, image_info, id, &status );  /* (WinePS4) */
 
     if (status == STATUS_NOT_SUPPORTED) status = STATUS_INVALID_IMAGE_FORMAT;
 
