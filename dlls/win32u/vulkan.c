@@ -1019,7 +1019,12 @@ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryA
     return VK_SUCCESS;
 
 failed:
-    WARN( "Failed to allocate memory, res %d\n", res );
+    /* WinePS4 (v01.46): said in wine.log. The driver may have allocated it and then failed to share it
+     * (export or import of a shared resource), which no other message shows: Unity's PROClient crashed on a
+     * shared texture this way, with only DXVK's "Memory allocation failed" to go by. */
+    ERR( "Failed to allocate memory, res %d: %llu bytes, memory type %u%s%s\n", res,
+         (unsigned long long)alloc_info->allocationSize, alloc_info->memoryTypeIndex,
+         export_info ? ", exported (a shared resource)" : "", import_win32 ? ", imported (a shared resource)" : "" );
     if (host_device_memory) device->p_vkFreeMemory( device->host.device, host_device_memory, NULL );
     if (memory->semaphore) device->p_vkDestroySemaphore( device->host.device, memory->semaphore, NULL );
     d3dkmt_destroy_resource( memory->local );
