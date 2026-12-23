@@ -1236,7 +1236,7 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
     if (flags & CONTEXT_FLOATING_POINT)
     {
         frame->xsave = context->FltSave;
-        frame->xsave.MxCsr = context->MxCsr;
+        frame->xsave.MxCsr = context->MxCsr & 0xffff;  /* WinePS4 v01.52: reserved bits make xrstor fault */
         frame->xstate.Mask |= XSTATE_MASK_LEGACY;
     }
     if (flags & CONTEXT_XSTATE)
@@ -1474,6 +1474,9 @@ NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size )
     if (flags & CONTEXT_I386_EXTENDED_REGISTERS)
     {
         memcpy( &frame->xsave, context->ExtendedRegisters, sizeof(frame->xsave) );
+        /* WinePS4 v01.52 (#43, NFS Most Wanted 2012): a program's CONTEXT with reserved bits set here made the
+         * dispatcher's xrstor fault, in a loop that never ended */
+        frame->xsave.MxCsr &= 0xffff;
         frame->restore_flags |= CONTEXT_FLOATING_POINT;
     }
     else if (flags & CONTEXT_I386_FLOATING_POINT)
@@ -2297,6 +2300,21 @@ static BOOL handle_syscall_fault( ucontext_t *sigcontext, EXCEPTION_RECORD *rec,
     }
     else
     {
+        static LONG reported;
+        const char *stack = ntdll_get_thread_data()->kernel_stack;
+
+        /* WinePS4 v01.52: a fault inside a Unix call (Vulkan, sound, ...) says where in an ordinary log */
+        if ((frame->restore_flags & 0x20000) && InterlockedIncrement( &reported ) <= 16)
+            ERR_(seh)( "fault %x at %p inside a Unix call, address %lx, returns to %lx\n", rec->ExceptionCode,
+                       rec->ExceptionAddress, rec->NumberParameters > 1 ? rec->ExceptionInformation[1] : 0, frame->rip );
+        /* a frame that goes back to the kernel stack is a broken one: its return would fault here again, for
+         * good */
+        if (frame->rsp >= (ULONG_PTR)stack && frame->rsp < (ULONG_PTR)stack + kernel_stack_size)
+        {
+            ERR_(seh)( "fault %x at %p: its system call would return onto the kernel stack (%lx), aborting\n",
+                       rec->ExceptionCode, rec->ExceptionAddress, frame->rsp );
+            abort_process( rec->ExceptionCode );
+        }
         TRACE_(seh)( "returning to user mode ip=%016lx ret=%08x\n", frame->rip, rec->ExceptionCode );
         RAX_sig(sigcontext) = rec->ExceptionCode;
         R13_sig(sigcontext) = (ULONG_PTR)NtCurrentTeb();
