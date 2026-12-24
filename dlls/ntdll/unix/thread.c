@@ -1248,6 +1248,34 @@ void set_thread_id( TEB *teb, DWORD pid, DWORD tid )
 
 
 /***********************************************************************
+ *           default_stack_reserve
+ *
+ * WinePS4 (v01.53): WINEPS4_THREAD_STACK_KB, the stack of a thread made without a size of its own, in place of
+ * the program's (its PE header's). Stacks are backed whole on the PS4: an Unreal Engine game's 24-36 such
+ * threads of 11.5 MiB took 275-414 MiB for the 2-14 MiB they used. Only ever smaller than the program's, never
+ * the first thread's, 0 or not set: the program's.
+ */
+static SIZE_T default_stack_reserve( SIZE_T reserve_size )
+{
+    static SIZE_T size = ~(SIZE_T)0;
+
+    /* (ntdll's thread pool passes the program's own size, as no size at all: threadpool.c) */
+    if (reserve_size && reserve_size != main_image_info.MaximumStackSize) return reserve_size;
+    if (size == ~(SIZE_T)0)
+    {
+        const char *env = getenv( "WINEPS4_THREAD_STACK_KB" );
+        SIZE_T kb = env ? strtoul( env, NULL, 10 ) : 0;
+
+        if (kb && kb < 1024) kb = 1024;  /* (virtual_alloc_thread_stack's least) */
+        size = kb && kb < main_image_info.MaximumStackSize / 1024 ? kb * 1024 : 0;
+        if (size) ERR( "threads without a stack size of their own get %lu KiB, not the program's %lu KiB\n",
+                       (unsigned long)kb, (unsigned long)(main_image_info.MaximumStackSize / 1024) );
+    }
+    return size ? size : reserve_size;
+}
+
+
+/***********************************************************************
  *           init_thread_stack
  */
 NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size, SIZE_T commit_size )
@@ -1471,7 +1499,8 @@ NTSTATUS WINAPI NtCreateThreadEx( HANDLE *handle, ACCESS_MASK access, OBJECT_ATT
 
     if ((status = virtual_alloc_teb( &teb ))) goto done;
 
-    if ((status = init_thread_stack( teb, get_zero_bits_limit( zero_bits ), stack_reserve, stack_commit )))
+    if ((status = init_thread_stack( teb, get_zero_bits_limit( zero_bits ),
+                                     default_stack_reserve( stack_reserve ), stack_commit )))
     {
         virtual_free_teb( teb );
         goto done;
