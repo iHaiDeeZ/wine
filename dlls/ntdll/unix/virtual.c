@@ -2306,9 +2306,11 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
             goto done;
         }
 
+        /* WinePS4 (v01.53): inaccessible until the extra space for the alignment is gone. On the PS4 an accessible
+         * page is backed and zeroed at once: each view cost 64 KiB more than it has, twice a small one's own. */
         for (;;)
         {
-            if ((ptr = anon_mmap_alloc( view_size, unix_prot )) == MAP_FAILED)
+            if ((ptr = anon_mmap_alloc( view_size, PROT_NONE )) == MAP_FAILED)
             {
                 status = (errno == ENOMEM) ? STATUS_NO_MEMORY : STATUS_INVALID_PARAMETER;
                 ERR( "anon mmap error %s, size %p, unix_prot %#x\n",
@@ -2322,6 +2324,12 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
             if (unmap_size) munmap( ptr, unmap_size );
         }
         ptr = unmap_extra_space( ptr, view_size, host_size, align_mask );
+        if (unix_prot != PROT_NONE && mprotect( ptr, host_size, unix_prot ))
+        {
+            ERR( "mprotect error %s, size %p, unix_prot %#x\n", strerror(errno), (void *)host_size, unix_prot );
+            unmap_area( ptr, host_size );
+            return STATUS_NO_MEMORY;
+        }
     }
 done:
     status = create_view( view_ret, ptr, size, vprot );
