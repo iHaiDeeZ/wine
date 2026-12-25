@@ -573,6 +573,18 @@ static void update_controller_list(void)
     LeaveCriticalSection(&xinput_cs);
 }
 
+/* A program asked for a slot with no controller, xinput_cs must be held. Programs ask for all four of
+ * them every frame: a look twice a second is enough, arrivals are told to the update thread (v01.57) */
+static void rescan_controllers(void)
+{
+    static ULONGLONG last;
+    ULONGLONG now = GetTickCount64();
+
+    if (last && now - last < 500) return;
+    last = now;
+    update_controller_list();
+}
+
 /* close a possibly opened controller, xinput_cs must be held */
 static void controller_destroy(struct xinput_controller *controller, BOOL already_removed)
 {
@@ -873,7 +885,7 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputSetState(DWORD index, XINPUT_VIBRATION *vib
     if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
 
     EnterCriticalSection(&xinput_cs);
-    if (!controllers[index].device) update_controller_list();
+    if (!controllers[index].device) rescan_controllers();
     if (!controllers[index].device)
         ret = ERROR_DEVICE_NOT_CONNECTED;
     else
@@ -897,7 +909,7 @@ static DWORD xinput_get_state(DWORD index, XINPUT_STATE *state)
     if (get_current_state(index, state)) return ERROR_SUCCESS;
 
     EnterCriticalSection(&xinput_cs);
-    update_controller_list();
+    rescan_controllers();
     ret = get_current_state(index, state) ? ERROR_SUCCESS : ERROR_DEVICE_NOT_CONNECTED;
     LeaveCriticalSection(&xinput_cs);
 
@@ -1197,7 +1209,7 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputGetCapabilitiesEx(DWORD unk, DWORD index, D
     if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
 
     EnterCriticalSection(&xinput_cs);
-    if (!controllers[index].device) update_controller_list();
+    if (!controllers[index].device) rescan_controllers();
     if (!controllers[index].device)
         ret = ERROR_DEVICE_NOT_CONNECTED;
     else if (flags & XINPUT_FLAG_GAMEPAD && controllers[index].caps.SubType != XINPUT_DEVSUBTYPE_GAMEPAD)
