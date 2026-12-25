@@ -2521,10 +2521,16 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
             when = now.QuadPart - when;
         }
 
+#ifdef __PS4_WINE__
+        /* No yield before a sleep: with all the cores busy at this priority it lasts longer than a short sleep,
+         * which was then over before it started. Sleep(1) in a loop never let a thread of a lower priority run. */
+        if (!when) return NtYieldExecution();
+#else
         /* Note that we yield after establishing the desired timeout, but
            we only care about the result of the yield for zero timeouts */
         status = NtYieldExecution();
         if (!when) return status;
+#endif
 
         for (;;)
         {

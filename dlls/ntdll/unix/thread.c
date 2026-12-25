@@ -1121,9 +1121,16 @@ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
  * base priority (-15, -2..2, 15) moves it from the priority the process gives its threads
  * (ps4_new_thread_priority: 700 for programs, 760 for launchers' web helpers; 256 highest .. 767 lowest)
  * by 10 a step, 40 for time critical and idle, never above 650: the desktop (640) and wineserver (600)
- * stay ahead of any program thread. A thread not started yet takes it in start_thread. */
+ * stay ahead of any program thread. A thread not started yet takes it in start_thread.
+ *
+ * (v01.54) The process's starvation guard may have the thread raised just now: told the new priority first, it
+ * puts the thread back to that one. WINEPS4_LOW_PRIORITY=normal: threads below normal run at the program's normal
+ * priority and take turns with the others at all times (a test: they then slow a busy game's frames). */
 extern int scePthreadSetprio( pthread_t thread, int prio );
+extern int pthread_getthreadid_np(void);
 extern int ps4_new_thread_priority;
+extern int ps4_teb_tid( void *teb );  /* (port/ps4_wine_port.c) */
+extern void ps4_guard_own_priority( int tid, int priority );  /* (ps4-kit's starvation guard) */
 
 static void ps4_windows_priority( HANDLE handle, BOOL starting )
 {
@@ -1131,6 +1138,7 @@ static void ps4_windows_priority( HANDLE handle, BOOL starting )
     unsigned int status;
     TEB *teb = NULL;
     int pid = 0, base = 0, running = 0, program, prio;
+    static int low_is_normal = -1;
 
     SERVER_START_REQ( get_thread_info )
     {
@@ -1145,7 +1153,6 @@ static void ps4_windows_priority( HANDLE handle, BOOL starting )
     }
     SERVER_END_REQ;
     if (status || !teb || !running || pid != HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess )) return;
-    if (starting && !base) return;
     data = (struct ntdll_thread_data *)&teb->GdiTebBatch;
     if (!data->pthread_id) return;
     program = ps4_new_thread_priority > 0 ? ps4_new_thread_priority : 700;
@@ -1154,6 +1161,14 @@ static void ps4_windows_priority( HANDLE handle, BOOL starting )
     else prio = program - 10 * base;
     if (prio < 650) prio = 650;
     if (prio > 767) prio = 767;
+    if (low_is_normal < 0)
+    {
+        const char *env = getenv( "WINEPS4_LOW_PRIORITY" );
+        low_is_normal = env && !strcmp( env, "normal" );
+    }
+    if (low_is_normal && prio > program) prio = program;
+    ps4_guard_own_priority( teb == NtCurrentTeb() ? pthread_getthreadid_np() : ps4_teb_tid( teb ), prio );
+    if (starting && !base) return;  /* (it has the program's from its start) */
     scePthreadSetprio( data->pthread_id, prio );
 }
 #endif
@@ -2127,6 +2142,23 @@ static void set_native_thread_name( HANDLE handle, const UNICODE_STRING *name )
     len = ntdll_wcstoumbs( name->Buffer, name->Length / sizeof(WCHAR), nameA, sizeof(nameA) - 1, FALSE );
     nameA[len] = '\0';
     pthread_setname_np( nameA );
+#elif defined(__PS4_WINE__)
+    /* the kernel's name for the thread: the starvation guard's lines, the thread profile and the freeze report
+     * show it (v01.54) */
+    extern int scePthreadRename( pthread_t thread, const char *name );
+    THREAD_BASIC_INFORMATION info;
+    char nameA[17];
+    TEB *teb;
+    int len;
+
+    if (NtQueryInformationThread( handle, ThreadBasicInformation, &info, sizeof(info), NULL )) return;
+    if (HandleToULong( info.ClientId.UniqueProcess ) != GetCurrentProcessId()) return;
+    if (!(teb = info.TebBaseAddress) || info.ExitStatus != STATUS_PENDING) return;
+    if (!((struct ntdll_thread_data *)&teb->GdiTebBatch)->pthread_id) return;
+    len = ntdll_wcstoumbs( name->Buffer, name->Length / sizeof(WCHAR), nameA, sizeof(nameA) - 1, FALSE );
+    if (len <= 0) return;
+    nameA[len] = 0;
+    scePthreadRename( ((struct ntdll_thread_data *)&teb->GdiTebBatch)->pthread_id, nameA );
 #elif defined(__FreeBSD__)
     unsigned int status;
     char nameA[64];

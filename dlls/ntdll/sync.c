@@ -847,8 +847,21 @@ static struct futex_queue *get_futex_queue( const void *addr )
 
 static void spin_lock( LONG *lock )
 {
+    unsigned int spins = 0;
+
+    /* WinePS4: the PS4 runs no thread while enough of a higher priority are busy. One that lost its core inside
+     * the lock never let go of it, and every thread that came to the lock after it spun for good: so sleep, longer
+     * each time, up to 16 ms. */
     while (InterlockedCompareExchange( lock, -1, 0 ))
-        YieldProcessor();
+    {
+        if (++spins % 1024) YieldProcessor();
+        else
+        {
+            LARGE_INTEGER delay;
+            delay.QuadPart = -10000 * (LONGLONG)(1 << min( spins / 1024 - 1, 4 ));
+            NtDelayExecution( FALSE, &delay );
+        }
+    }
 }
 
 static void spin_unlock( LONG *lock )

@@ -42,6 +42,7 @@
 #include <mntent.h>
 #endif
 #include <poll.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #ifdef HAVE_SYS_STATVFS_H
 # include <sys/statvfs.h>
@@ -6163,6 +6164,610 @@ static void ps4fr_note_read( HANDLE handle, ULONG length, UINT total, unsigned i
 #endif /* __PS4_WINE__ */
 
 /******************************************************************************
+ * WinePS4: reading ahead (WINEPS4_READ_AHEAD=n: with n MiB of memory; not set or 0: off).
+ *
+ * A game's start and its levels read the same parts of the same big files in nearly the same order each time, and
+ * wait for the disk for most of it, while the disk stands still whenever the game computes, shows a menu or waits
+ * for something else. So the reads of files of 16 MiB and more (32 to 256 KiB each, at an offset) are written to a
+ * list, <prefix>/readahead/<program>.txt, and the next time a thread of ours reads them ahead, as many as fit in
+ * the memory, in the order of the list but with fewer seeks. NtReadFile takes them from there. A read that is
+ * in the list but not there yet waits for that thread, which does it next: the disk serves one row of reads, not two.
+ *
+ * The data is always this start's: the list only says what to read. A read that isn't in the list goes to the disk
+ * and is added to it. Reads that go on elsewhere in the list (another level) move the thread there, reads that
+ * aren't in it at all empty the memory. A file whose size changed throws the list away, one written to after it
+ * was opened here is read from the disk.
+ *
+ * The list, a line each:  F <file> <size> <Unix path>    R <file> <offset> <length>   (hexadecimal but the file)
+ */
+#define RA_MIN_FILE   (16 << 20)
+#define RA_MIN_READ   0x8000
+#define RA_BUFFER     0x40000   /* the longest read, and what each takes of the memory */
+#define RA_SLAB       32        /* buffers mapped at once: 8 MiB */
+#define RA_MAX_SLABS  256
+#define RA_MAX_ITEMS  0x10000
+#define RA_MAX_FILES  8
+#define RA_HASH       0x4000
+#define RA_QUIET      400       /* ms without a read of the program before the thread reads ahead */
+#define RA_SORT       128       /* the reads the next one is chosen from: the nearest one further on the disk */
+#define RA_NEAR       2048      /* what order the reads may come in: this far from the last one in the list (Unreal's came
+                                   up to 2000 off from one start to the next) */
+#define RA_BEHIND     256       /* this far behind it, what was read ahead makes room for what comes, when all is in use */
+
+enum ra_state { RA_IDLE, RA_LOADING, RA_READY, RA_DONE };
+
+struct ra_item
+{
+    off_t          offset;
+    unsigned int   length;
+    int            got;     /* what the read returned */
+    int            next;    /* of the same hash */
+    unsigned short users;   /* threads copying from data */
+    unsigned char  file;
+    unsigned char  state;
+    char          *data;
+};
+
+static struct
+{
+    dev_t   dev;
+    ino_t   ino;
+    off_t   size;
+    time_t  mtime, ctime;
+    int     fd;     /* the thread's own; -1: not to be read ahead */
+} ra_files[RA_MAX_FILES];
+
+static struct { char *base; unsigned int free; } ra_slabs[RA_MAX_SLABS];
+static struct ra_item *ra_items;
+static int ra_hash[RA_HASH];
+static int ra_count, ra_listed, ra_file_count;  /* reads known, those of them from the list */
+static int ra_first;                       /* no read before this one is idle or ready */
+static int ra_pos;                         /* the furthest read the program did */
+static int ra_top;                         /* the furthest one read ahead */
+static int ra_wanted = -1;                 /* a read the program waits for */
+static int ra_far, ra_far_pos, ra_strange; /* reads in a row elsewhere in the list, not in it */
+static int ra_ahead, ra_ahead_pos;         /* reads in a row that were there, but far ahead */
+static BOOL ra_asleep;                     /* the program is doing something the list doesn't have */
+static unsigned int ra_buffers, ra_used, ra_mapped;
+static int ra_list_fd = -1, ra_head_file = -1;
+static off_t ra_head;
+static unsigned long long ra_wanted_time, ra_read_time, ra_told_time;
+static unsigned long long ra_hits, ra_waits, ra_misses;  /* bytes, waits: of the hits */
+static char ra_text[4096];
+static unsigned int ra_text_len;
+static unsigned long long ra_text_time;
+static pthread_mutex_t ra_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ra_work = PTHREAD_COND_INITIALIZER, ra_loaded = PTHREAD_COND_INITIALIZER;
+static pthread_once_t ra_once = PTHREAD_ONCE_INIT;
+#ifdef __PS4_WINE__
+extern unsigned long long ps4_vm_direct_total_free(void);
+#define RA_FREE_FLOOR (640ull << 20)
+#endif
+
+static unsigned long long ra_now(void)  /* ms */
+{
+    struct timespec ts;
+    clock_gettime( CLOCK_MONOTONIC, &ts );
+    return ts.tv_sec * 1000ull + ts.tv_nsec / 1000000;
+}
+
+/* written to in the last seconds: a write from now on may leave its time as it is */
+static BOOL ra_just_written( const struct stat *st )
+{
+    const time_t now = time( NULL );
+    /* (a time to come, the console's clock was set back: a write changes it) */
+    return (now - st->st_mtime < 3 && st->st_mtime - now < 3) || (now - st->st_ctime < 3 && st->st_ctime - now < 3);
+}
+
+static unsigned int ra_key( int file, off_t offset )
+{
+    return ((unsigned int)(offset >> 14) * 0x9e3779b1u + file) >> 18;  /* (14 bits) */
+}
+
+static char *ra_alloc(void)
+{
+    int i, slot = -1;
+#ifdef __PS4_WINE__
+    static unsigned long long asked;
+    static BOOL low;
+
+    /* asked for buffers there already too: as the program needs more, the memory read ahead with gets less */
+    if (!asked || ra_now() - asked > 250)
+    {
+        low = ps4_vm_direct_total_free() < RA_FREE_FLOOR;
+        asked = ra_now();
+    }
+    if (low) return NULL;
+#endif
+
+    for (i = 0; i < RA_MAX_SLABS; i++)
+    {
+        if (ra_slabs[i].free)
+        {
+            int bit = __builtin_ctz( ra_slabs[i].free );
+            ra_slabs[i].free &= ~(1u << bit);
+            ra_used++;
+            return ra_slabs[i].base + bit * RA_BUFFER;
+        }
+        if (slot == -1 && !ra_slabs[i].base) slot = i;
+    }
+    if (slot == -1) return NULL;
+    ra_slabs[slot].base = mmap( NULL, RA_SLAB * RA_BUFFER, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
+    if (ra_slabs[slot].base == MAP_FAILED)
+    {
+        ra_slabs[slot].base = NULL;
+        return NULL;
+    }
+    ra_mapped++;
+    ra_slabs[slot].free = ~1u;
+    ra_used++;
+    return ra_slabs[slot].base;
+}
+
+static void ra_free( char *data )
+{
+    int i;
+
+    for (i = 0; i < RA_MAX_SLABS; i++)
+    {
+        if (!ra_slabs[i].base || data < ra_slabs[i].base || data >= ra_slabs[i].base + RA_SLAB * RA_BUFFER) continue;
+        ra_slabs[i].free |= 1u << ((data - ra_slabs[i].base) / RA_BUFFER);
+        ra_used--;
+        /* one empty slab is kept while more is to be read */
+        if (ra_slabs[i].free == ~0u && (ra_mapped * RA_SLAB - ra_used > RA_SLAB || ra_first >= ra_listed || ra_asleep || !ra_buffers))
+        {
+            munmap( ra_slabs[i].base, RA_SLAB * RA_BUFFER );
+            ra_slabs[i].base = NULL;
+            ra_slabs[i].free = 0;
+            ra_mapped--;
+        }
+        return;
+    }
+}
+
+static BOOL ra_same( const struct ra_item *a, const struct ra_item *b )
+{
+    return a->file == b->file && a->offset == b->offset && a->length == b->length;
+}
+
+/* the reads from start to end that were read ahead and not used: their memory is free again */
+static void ra_forget( int start, int end, BOOL again )
+{
+    int i;
+
+    for (i = max( start, 0 ); i < min( end, ra_listed ); i++)
+    {
+        struct ra_item *item = ra_items + i;
+
+        if (item->state == RA_READY && !item->users)
+        {
+            ra_free( item->data );
+            item->data = NULL;
+            item->state = again ? RA_IDLE : RA_DONE;
+        }
+        else if (item->state == RA_IDLE && !again) item->state = RA_DONE;
+    }
+}
+
+/* the next read for the thread, -1: none now */
+static int ra_pick(void)
+{
+    int i, j, n = 0, best = -1, lowest = -1, count = ra_now() - ra_wanted_time < 100 ? 8 : RA_SORT;
+
+    if ((i = ra_wanted) != -1)
+    {
+        ra_wanted = -1;
+        if (ra_items[i].state == RA_IDLE) return i;
+        /* given up or passed on by another thread meanwhile: whoever waits has to look again */
+        pthread_cond_broadcast( &ra_loaded );
+    }
+    if (ra_asleep) return -1;
+    while (ra_first < ra_listed && ra_items[ra_first].state == RA_DONE) ra_first++;
+    for (i = ra_first; ra_used >= ra_buffers && i < min( ra_pos - RA_BEHIND, ra_listed ); i++)
+        if (ra_items[i].state == RA_READY) ra_forget( i, i + 1, FALSE );
+    if (ra_used >= ra_buffers) return -1;
+    for (i = ra_first; i < ra_listed && n < count; i++)
+    {
+        struct ra_item *item = ra_items + i;
+
+        if (item->state != RA_IDLE) continue;
+        if (ra_files[item->file].fd == -1)
+        {
+            item->state = RA_DONE;
+            continue;
+        }
+        /* the same data is there or coming, for an earlier read: ra_used_up passes it on */
+        for (j = ra_hash[ra_key( item->file, item->offset )]; j != -1; j = ra_items[j].next)
+            if ((ra_items[j].state == RA_READY || ra_items[j].state == RA_LOADING) && ra_same( item, ra_items + j )) break;
+        if (j != -1) continue;
+        n++;
+        if (lowest == -1 || item->file < ra_items[lowest].file ||
+            (item->file == ra_items[lowest].file && item->offset < ra_items[lowest].offset)) lowest = i;
+        if (item->file == ra_head_file && item->offset >= ra_head &&
+            (best == -1 || item->offset < ra_items[best].offset)) best = i;
+    }
+    return best != -1 ? best : lowest;
+}
+
+static void *ra_thread( void *arg )
+{
+    struct timespec until;
+    struct ra_item *item;
+    char *data;
+    ssize_t got;
+    int i;
+
+    pthread_mutex_lock( &ra_mutex );
+    for (;;)
+    {
+        /* the program reads: not now, only what it waits for. (Reading on beside it made a start slower: its order
+         * differs from the list's, so what was read ahead was thrown away and read again.) */
+        if (ra_wanted == -1 && ra_now() - ra_read_time < RA_QUIET)
+        {
+            clock_gettime( CLOCK_REALTIME, &until );
+            if ((until.tv_nsec += 10000000) >= 1000000000)
+            {
+                until.tv_nsec -= 1000000000;
+                until.tv_sec++;
+            }
+            pthread_cond_timedwait( &ra_work, &ra_mutex, &until );
+            continue;
+        }
+        if ((i = ra_pick()) == -1)
+        {
+            pthread_cond_wait( &ra_work, &ra_mutex );
+            continue;
+        }
+        item = ra_items + i;
+        if (!(data = ra_alloc()))
+        {
+            /* no memory: the program reads this one itself */
+            if (!ra_used) item->state = RA_DONE;
+            else ra_buffers = ra_used;  /* (no more than there is) */
+            if (item->state == RA_IDLE && ra_now() - ra_wanted_time < 100) item->state = RA_DONE;
+            pthread_cond_broadcast( &ra_loaded );
+            continue;
+        }
+        item->state = RA_LOADING;
+        pthread_mutex_unlock( &ra_mutex );
+
+        while ((got = pread( ra_files[item->file].fd, data, item->length, item->offset )) == -1 && errno == EINTR) ;
+
+        pthread_mutex_lock( &ra_mutex );
+        ra_head_file = item->file;
+        ra_head = item->offset + item->length;
+        if (got > 0 && ra_buffers)  /* (0: read_ahead_give_back meanwhile) */
+        {
+            item->data = data;
+            item->got = got;
+            item->state = RA_READY;
+            ra_top = max( ra_top, i );
+        }
+        else
+        {
+            ra_free( data );
+            item->state = RA_DONE;
+        }
+        pthread_cond_broadcast( &ra_loaded );
+    }
+    return NULL;
+}
+
+static int ra_add( int file, off_t offset, unsigned int length, unsigned char state )
+{
+    struct ra_item *item = ra_items + ra_count;
+    unsigned int key = ra_key( file, offset );
+
+    if (ra_count >= RA_MAX_ITEMS) return -1;
+    memset( item, 0, sizeof(*item) );
+    item->offset = offset;
+    item->length = length;
+    item->file = file;
+    item->state = state;
+    item->next = ra_hash[key];
+    ra_hash[key] = ra_count;
+    return ra_count++;
+}
+
+/* a line for the list; written a few at a time */
+static void ra_write( const char *text, unsigned int len )
+{
+    if (ra_list_fd == -1) return;
+    if (ra_text_len + len > sizeof(ra_text) || (ra_text_len && ra_now() - ra_text_time > 1000))
+    {
+        if (write( ra_list_fd, ra_text, ra_text_len ) != ra_text_len)  /* (the disk is full?) */
+        {
+            close( ra_list_fd );
+            ra_list_fd = -1;
+            return;
+        }
+        ra_text_len = 0;
+    }
+    if (len > sizeof(ra_text)) return;
+    if (!ra_text_len) ra_text_time = ra_now();
+    memcpy( ra_text + ra_text_len, text, len );
+    ra_text_len += len;
+}
+
+static BOOL ra_read_list( const char *name )
+{
+    char line[1200], path[1024];
+    unsigned long long a, b;
+    struct stat st;
+    BOOL valid = TRUE;
+    FILE *f;
+    int i;
+
+    if (!(f = fopen( name, "r" ))) return FALSE;
+    while (valid && fgets( line, sizeof(line), f ))
+    {
+        if (sscanf( line, "F %d %llx %1023[^\n]", &i, &a, path ) == 3)
+        {
+            int fd = i == ra_file_count && i < RA_MAX_FILES ? open( path, O_RDONLY | O_CLOEXEC ) : -1;
+
+            if (fd == -1 || fstat( fd, &st ) || st.st_size != a || ra_just_written( &st ))
+            {
+                if (fd != -1) close( fd );
+                valid = FALSE;
+                break;
+            }
+            ra_files[i].dev = st.st_dev;
+            ra_files[i].ino = st.st_ino;
+            ra_files[i].size = st.st_size;
+            ra_files[i].mtime = st.st_mtime;
+            ra_files[i].ctime = st.st_ctime;
+            ra_files[i].fd = fd;
+            ra_file_count++;
+        }
+        else if (sscanf( line, "R %d %llx %llx", &i, &a, &b ) == 3)
+        {
+            if (i >= 0 && i < ra_file_count && b >= RA_MIN_READ && b <= RA_BUFFER && a < ra_files[i].size)
+                ra_add( i, a, b, RA_IDLE );
+        }
+    }
+    fclose( f );
+    if (!valid)  /* another version of the game: a new list */
+    {
+        while (ra_file_count) close( ra_files[--ra_file_count].fd );
+        for (i = 0; i < RA_HASH; i++) ra_hash[i] = -1;
+        ra_count = 0;
+    }
+    ra_listed = ra_count;
+    return valid;
+}
+
+static void ra_init(void)
+{
+    const char *env = getenv( "WINEPS4_READ_AHEAD" );
+    const UNICODE_STRING *image;
+    int i, len, start, mb = env ? atoi( env ) : 0;
+    char *name, exe[64];
+    pthread_attr_t attr;
+    sigset_t set, old;
+    pthread_t thread;
+    BOOL valid;
+
+    if (mb <= 0 || in_wow64_call()) return;
+    image = &peb->ProcessParameters->ImagePathName;
+    for (start = len = image->Length / sizeof(WCHAR); start && image->Buffer[start - 1] != '\\' &&
+         image->Buffer[start - 1] != '/'; start--) ;
+    for (i = 0; start < len && i < sizeof(exe) - 1; i++, start++)
+    {
+        WCHAR ch = image->Buffer[start];
+        exe[i] = ch >= 'A' && ch <= 'Z' ? ch + 32 : ch > ' ' && ch < 127 ? ch : '_';
+    }
+    exe[i] = 0;
+    if (asprintf( &name, "%s/readahead", config_dir ) == -1) return;
+    mkdir( name, 0777 );
+    free( name );
+    if (asprintf( &name, "%s/readahead/%s.txt", config_dir, exe ) == -1) return;
+    if (!(ra_items = malloc( RA_MAX_ITEMS * sizeof(*ra_items) ))) return;
+    for (i = 0; i < RA_HASH; i++) ra_hash[i] = -1;
+    valid = ra_read_list( name );
+    ra_list_fd = open( name, O_WRONLY | O_CREAT | O_CLOEXEC | (valid ? O_APPEND : O_TRUNC), 0666 );
+    ra_buffers = min( mb * 4, RA_MAX_SLABS * RA_SLAB );
+    ERR( "reading ahead with %d MiB: %s, %d reads in it\n", mb, valid ? "the list is there" : "a new list", ra_listed );
+    free( name );
+    if (!ra_listed) return;
+
+    sigfillset( &set );
+    pthread_sigmask( SIG_BLOCK, &set, &old );  /* (not a thread of Wine's: no signals for it) */
+    pthread_attr_init( &attr );
+    pthread_attr_setstacksize( &attr, 0x20000 );
+    pthread_attr_setdetachstate( &attr, PTHREAD_CREATE_DETACHED );
+    if (pthread_create( &thread, &attr, ra_thread, NULL ))
+    {
+        for (i = 0; i < ra_listed; i++) ra_items[i].state = RA_DONE;
+        ra_first = ra_listed;
+    }
+    pthread_attr_destroy( &attr );
+    pthread_sigmask( SIG_SETMASK, &old, NULL );
+}
+
+/* The memory for something that needs it more (the GPU driver has none left, port/ps4_wine_vm.c): no more reading
+ * ahead in this process. */
+void read_ahead_give_back(void)
+{
+    if (!ra_mapped) return;
+    pthread_mutex_lock( &ra_mutex );  /* (held for moments only, never by a thread that is in the GPU driver) */
+    ra_buffers = 0;
+    ra_forget( 0, ra_listed, FALSE );
+    ra_first = ra_listed;
+    pthread_cond_broadcast( &ra_loaded );
+    pthread_mutex_unlock( &ra_mutex );
+}
+
+/* the read of item i was given to the program */
+static void ra_used_up( int i )  /* (ra_mutex held) */
+{
+    struct ra_item *item = ra_items + i;
+    int j, next = -1;
+
+    if (--item->users || item->state != RA_READY) return;
+    /* read again soon, says the list? */
+    if (ra_used <= ra_buffers)
+        for (j = ra_hash[ra_key( item->file, item->offset )]; j != -1; j = ra_items[j].next)
+            if (ra_items[j].state == RA_IDLE && j > i && j < i + ra_buffers && ra_same( item, ra_items + j )) next = j;
+    if (next != -1)
+    {
+        ra_items[next].data = item->data;
+        ra_items[next].got = item->got;
+        ra_items[next].state = RA_READY;
+    }
+    else ra_free( item->data );
+    item->data = NULL;
+    item->state = RA_DONE;
+}
+
+/* The read of a big file, FALSE: it has to come from the disk */
+static BOOL read_ahead( HANDLE handle, int fd, void *buffer, ULONG length, off_t offset, int *result )
+{
+    int i, j, file, idle = -1, known = -1;
+    struct ra_item *item;
+    struct stat st;
+    sigset_t sigset;
+    char line[1100], *name = NULL;
+    BOOL waited = FALSE;
+
+    if (length < RA_MIN_READ || length > RA_BUFFER) return FALSE;
+    if (fstat( fd, &st ) || !S_ISREG( st.st_mode ) || st.st_size < RA_MIN_FILE || offset >= st.st_size) return FALSE;
+    pthread_once( &ra_once, ra_init );  /* (here: a list only for programs that read big files) */
+    if (!ra_items) return FALSE;
+
+    server_enter_uninterrupted_section( &ra_mutex, &sigset );
+    ra_read_time = ra_now();
+again:
+    for (file = 0; file < ra_file_count; file++)
+        if (ra_files[file].ino == st.st_ino && ra_files[file].dev == st.st_dev) break;
+    if (file == ra_file_count)
+    {
+        if (file == RA_MAX_FILES) goto direct;
+        if (!name)  /* ask for its name without the lock */
+        {
+            server_leave_uninterrupted_section( &ra_mutex, &sigset );
+            if (server_get_unix_name( handle, &name )) return FALSE;
+            server_enter_uninterrupted_section( &ra_mutex, &sigset );
+            goto again;
+        }
+        ra_files[file].dev = st.st_dev;
+        ra_files[file].ino = st.st_ino;
+        ra_files[file].size = st.st_size;
+        ra_files[file].mtime = st.st_mtime;
+        ra_files[file].ctime = st.st_ctime;
+        ra_files[file].fd = -1;
+        ra_file_count++;
+        if (strlen( name ) < 1024)
+        {
+            snprintf( line, sizeof(line), "F %d %llx %s\n", file, (unsigned long long)st.st_size, name );
+            ra_write( line, strlen( line ));
+        }
+        else ra_file_count = RA_MAX_FILES;
+    }
+    free( name );
+    name = NULL;
+    /* written to since (ctime: also when the program set the old time again) */
+    if (ra_files[file].size != st.st_size || ra_files[file].mtime != st.st_mtime ||
+        ra_files[file].ctime != st.st_ctime) goto direct;
+
+    /* ready, being read, the next in the list, any in the list */
+    for (i = -1, j = ra_hash[ra_key( file, offset )]; j != -1; j = ra_items[j].next)
+    {
+        item = ra_items + j;
+        if (item->file != file || item->offset != offset || item->length < length) continue;
+        known = j;
+        /* (later reads come first in a hash's row: the last one found is the next) */
+        if (item->state == RA_READY) i = j;
+        else if (item->state == RA_LOADING) { if (i == -1 || ra_items[i].state == RA_LOADING) i = j; }
+        else if (item->state == RA_IDLE && (idle == -1 || j >= ra_pos - RA_NEAR)) idle = j;
+    }
+    if (i == -1 && idle != -1 && ra_buffers)
+    {
+        /* idle: next, if the program is about there in the list */
+        if (idle >= ra_pos - RA_NEAR && idle <= max( ra_pos, ra_top ) + RA_NEAR) i = idle;
+        else
+        {
+            if (abs( idle - ra_far_pos ) > RA_NEAR) ra_far = 0;
+            ra_far_pos = idle;
+            if (++ra_far >= 8)
+            {
+                TRACE( "going on at %d, was at %d\n", idle, ra_pos );
+                ra_forget( 0, ra_listed, TRUE );
+                ra_first = ra_pos = ra_top = i = idle;
+            }
+        }
+    }
+    if (i != -1)
+    {
+        item = ra_items + i;
+        ra_far = ra_strange = 0;
+        ra_asleep = FALSE;
+        while (item->state == RA_IDLE || item->state == RA_LOADING)
+        {
+            waited = TRUE;
+            ra_wanted_time = ra_now();
+            if (item->state == RA_IDLE && ra_wanted == -1)
+            {
+                ra_wanted = i;
+                pthread_cond_signal( &ra_work );
+            }
+            pthread_cond_wait( &ra_loaded, &ra_mutex );
+        }
+        if (item->state == RA_READY)
+        {
+            item->users++;
+            *result = min( item->got, length );
+            server_leave_uninterrupted_section( &ra_mutex, &sigset );
+            memcpy( buffer, item->data, *result );
+            server_enter_uninterrupted_section( &ra_mutex, &sigset );
+            ra_hits += *result;
+            if (waited) ra_waits += *result;
+            ra_used_up( i );
+            if (i > ra_pos + RA_NEAR)
+            {
+                /* the program leaves something out this time, or reads something again */
+                if (!ra_ahead || i < ra_ahead_pos) ra_ahead_pos = i;
+                if (++ra_ahead >= 16) ra_pos = ra_ahead_pos;
+            }
+            else ra_pos = max( ra_pos, i );
+            if (i <= ra_pos + RA_NEAR) ra_ahead = 0;
+            ra_forget( ra_first, ra_pos - RA_NEAR, FALSE );
+            pthread_cond_signal( &ra_work );
+            if (ra_now() - ra_told_time > 10000)
+            {
+                ra_told_time = ra_now();
+                ERR( "read ahead: %llu MiB given (%llu of them waited for), %llu MiB read by the program itself, %u MiB there\n",
+                       ra_hits >> 20, ra_waits >> 20, ra_misses >> 20, ra_used * (RA_BUFFER >> 10) >> 10 );
+            }
+            server_leave_uninterrupted_section( &ra_mutex, &sigset );
+            return TRUE;
+        }
+    }
+    if (known == -1 || !ra_listed)
+    {
+        /* new: into the list */
+        if (ra_add( file, offset, length, RA_DONE ) != -1)
+        {
+            snprintf( line, sizeof(line), "R %d %llx %x\n", file, (unsigned long long)offset, (unsigned int)length );
+            ra_write( line, strlen( line ));
+        }
+        if (known == -1 && ++ra_strange == 128)
+        {
+            /* nothing of the list for 32 MiB: the memory is of no use */
+            ra_asleep = TRUE;
+            ra_forget( 0, ra_listed, TRUE );
+        }
+    }
+    else if (ra_items[known].state == RA_IDLE) ra_items[known].state = RA_DONE;
+direct:
+    ra_misses += length;
+    ra_read_time = ra_now();
+    server_leave_uninterrupted_section( &ra_mutex, &sigset );
+    free( name );
+    return FALSE;
+}
+
+
+/******************************************************************************
  *              NtReadFile   (NTDLL.@)
  */
 NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
@@ -6220,6 +6825,7 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
         if (offset && offset->QuadPart != FILE_USE_FILE_POINTER_POSITION)
         {
             /* async I/O doesn't make sense on regular files */
+            if (!read_ahead( handle, unix_handle, buffer, length, offset->QuadPart, &result ))
             while ((result = virtual_locked_pread( unix_handle, buffer, length, offset->QuadPart )) == -1)
             {
                 if (errno != EINTR)
