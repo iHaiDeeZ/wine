@@ -2633,12 +2633,53 @@ NTSTATUS WINAPI NtSetSystemTime( const LARGE_INTEGER *new, LARGE_INTEGER *old )
 }
 
 
+#ifdef __PS4_WINE__
+/* (v01.57) DXVK's frame rate limiter sleeps until the next frame is due, on Windows only most of the way: it takes
+ * four timer periods and a sixth of the frame off the sleep and reads the clock in a loop for that long, as sleeps
+ * there are inexact. At 30 fps with our 1 ms that was 9.5 of 33.3 ms: 28% of a core for dxvk-queue. NtDelayExecution
+ * is as good as the kernel's own timer here, and without a timer resolution DXVK sleeps all the way (what it means
+ * to do on Wine, by its util_sleep.cpp). So a DXVK DLL is told that there is none; any other caller still gets it.
+ * WINEPS4_LIMITER_SLEEP=0 (Settings > Diagnostics): as before. */
+static BOOL is_dxvk_caller(void)
+{
+    extern ULONG_PTR ps4_syscall_caller(void);  /* signal_x86_64.c */
+    static const char * const names[] = { "d3d8.dll", "d3d9.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll" };
+    char buffer[sizeof(MEMORY_SECTION_NAME) + 1024 * sizeof(WCHAR)] DECLSPEC_ALIGN(8);
+    MEMORY_SECTION_NAME *name = (MEMORY_SECTION_NAME *)buffer;
+    const char *env = getenv( "WINEPS4_LIMITER_SLEEP" );
+    unsigned int i, j, len, pos;
+    ULONG_PTR caller;
+    SIZE_T size;
+
+    if (env && !strcmp( env, "0" )) return FALSE;
+    if (!(caller = ps4_syscall_caller())) return FALSE;
+    if (NtQueryVirtualMemory( NtCurrentProcess(), (void *)caller, MemoryMappedFilenameInformation, buffer,
+                              sizeof(buffer), &size ))
+        return FALSE;
+    len = name->SectionFileName.Length / sizeof(WCHAR);
+    for (pos = len; pos; pos--) if (name->SectionFileName.Buffer[pos - 1] == '\\') break;
+    for (i = 0; i < ARRAY_SIZE(names); i++)
+    {
+        if (strlen( names[i] ) != len - pos) continue;
+        for (j = 0; j < len - pos; j++)
+            if ((name->SectionFileName.Buffer[pos + j] | 0x20) != (names[i][j] | 0x20)) break;
+        if (j < len - pos) continue;
+        fprintf( stderr, "wineps4: %s sleeps until a frame is due with no busy wait\n", names[i] );
+        return TRUE;
+    }
+    return FALSE;
+}
+#endif
+
 /***********************************************************************
  *              NtQueryTimerResolution (NTDLL.@)
  */
 NTSTATUS WINAPI NtQueryTimerResolution( ULONG *min_res, ULONG *max_res, ULONG *current_res )
 {
     TRACE( "(%p,%p,%p)\n", min_res, max_res, current_res );
+#ifdef __PS4_WINE__
+    if (is_dxvk_caller()) return STATUS_NOT_IMPLEMENTED;
+#endif
     *max_res = *current_res = 10000; /* See NtSetTimerResolution() */
     *min_res = 156250;
     return STATUS_SUCCESS;

@@ -1156,6 +1156,20 @@ void *get_wow_context( CONTEXT *context )
 }
 
 
+#ifdef __PS4_WINE__
+/* (v01.57) where the program's call into ntdll.dll that this thread is in returns to; 0: unknown */
+ULONG_PTR ps4_syscall_caller(void)
+{
+    I386_CONTEXT *wow = get_cpu_area( IMAGE_FILE_MACHINE_I386 );
+    ULONG_PTR ret = 0;
+
+    if (wow) virtual_uninterrupted_read_memory( ULongToPtr( wow->Esp ), &ret, sizeof(ULONG) );
+    else virtual_uninterrupted_read_memory( (void *)get_syscall_frame()->rsp, &ret, sizeof(ret) );
+    return ret;
+}
+#endif
+
+
 /***********************************************************************
  *              NtSetContextThread  (NTDLL.@)
  *              ZwSetContextThread  (NTDLL.@)
