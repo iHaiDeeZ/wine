@@ -144,6 +144,7 @@ struct func_device
 {
     struct device base;
     DEVICE_OBJECT *bus_device;
+    BOOL children_reported;  /* (v01.57) the PnP manager knows the two below, and removes them */
 
     /* the bogus HID gamepad, as exposed by native XUSB */
     DEVICE_OBJECT *gamepad_device;
@@ -762,6 +763,7 @@ static NTSTATUS WINAPI fdo_pnp(DEVICE_OBJECT *device, IRP *irp)
                 call_fastcall_func1(ObfReferenceObject, child);
                 devices->Count++;
             }
+            fdo->children_reported = TRUE;
 
             irp->IoStatus.Information = (ULONG_PTR)devices;
             irp->IoStatus.Status = STATUS_SUCCESS;
@@ -792,6 +794,12 @@ static NTSTATUS WINAPI fdo_pnp(DEVICE_OBJECT *device, IRP *irp)
         IoSkipCurrentIrpStackLocation(irp);
         status = IoCallDriver(fdo->bus_device, irp);
         IoDetachDevice(fdo->bus_device);
+        /* (v01.57) gone again before the PnP manager asked for them: nobody else deletes them */
+        if (!fdo->children_reported)
+        {
+            if (fdo->xinput_device) IoDeleteDevice(fdo->xinput_device);
+            if (fdo->gamepad_device) IoDeleteDevice(fdo->gamepad_device);
+        }
         if (fdo->cs.DebugInfo)
             fdo->cs.DebugInfo->Spare[0] = 0;
         RtlDeleteCriticalSection(&fdo->cs);

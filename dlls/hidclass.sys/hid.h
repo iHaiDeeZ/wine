@@ -69,6 +69,7 @@ struct func_device
 
     DEVICE_OBJECT **child_pdos;
     UINT child_count;
+    BOOL children_reported;  /* (v01.57) the PnP manager knows the children, and removes them */
 };
 
 struct phys_device

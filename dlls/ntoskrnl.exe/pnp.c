@@ -1435,6 +1435,19 @@ static NTSTATUS WINAPI pnp_manager_driver_entry( DRIVER_OBJECT *driver, UNICODE_
     return STATUS_SUCCESS;
 }
 
+/* (v01.57) a deleted device's children aren't to be asked for anymore: its memory is freed, and may
+ * be another device's by then */
+void pnp_manager_forget_device( DEVICE_OBJECT *device )
+{
+    size_t i, count = 0;
+
+    EnterCriticalSection( &invalidated_devices_cs );
+    for (i = 0; i < invalidated_devices_count; i++)
+        if (invalidated_devices[i] != device) invalidated_devices[count++] = invalidated_devices[i];
+    invalidated_devices_count = count;
+    LeaveCriticalSection( &invalidated_devices_cs );
+}
+
 static DWORD CALLBACK device_enum_thread_proc(void *arg)
 {
     for (;;)

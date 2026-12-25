@@ -447,6 +447,9 @@ static void bus_unlink_hid_device(DEVICE_OBJECT *device)
 
     RtlEnterCriticalSection(&device_list_cs);
     list_remove(&ext->entry);
+    /* (v01.57) this runs twice for a device that was unplugged, then when it is deleted: the second
+     * time took a controller that had come back in between out of the list */
+    list_init(&ext->entry);
     RtlLeaveCriticalSection(&device_list_cs);
 }
 

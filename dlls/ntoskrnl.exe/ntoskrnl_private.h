@@ -105,6 +105,7 @@ void ObReferenceObject( void *obj );
 void pnp_manager_start(void);
 void pnp_manager_stop_driver( struct wine_driver *driver );
 void pnp_manager_stop(void);
+void pnp_manager_forget_device( DEVICE_OBJECT *device );
 
 void CDECL wine_enumerate_root_devices( const WCHAR *driver_name );
 

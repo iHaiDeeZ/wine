@@ -385,6 +385,7 @@ static NTSTATUS fdo_pnp(DEVICE_OBJECT *device, IRP *irp)
                 call_fastcall_func1( ObfReferenceObject, fdo->child_pdos[i] );
                 devices->Count++;
             }
+            fdo->children_reported = TRUE;
 
             irp->IoStatus.Information = (ULONG_PTR)devices;
             irp->IoStatus.Status = STATUS_SUCCESS;
@@ -409,6 +410,15 @@ static NTSTATUS fdo_pnp(DEVICE_OBJECT *device, IRP *irp)
             if ((status = minidriver->PNPDispatch( device, irp ))) return status;
             if (fdo->io_irp) KeWaitForSingleObject( &fdo->io_event, Executive, KernelMode, FALSE, NULL );
             free( fdo->io_packet );
+
+            /* (v01.57) A device gone again before the PnP manager asked for its children: nobody else
+             * deletes them, and their names, made of addresses, refused the controller that came back
+             * at the same address. */
+            if (!fdo->children_reported)
+            {
+                UINT i;
+                for (i = 0; i < fdo->child_count; ++i) IoDeleteDevice( fdo->child_pdos[i] );
+            }
 
             HidP_FreeCollectionDescription( &fdo->device_desc );
             free( fdo->child_pdos );

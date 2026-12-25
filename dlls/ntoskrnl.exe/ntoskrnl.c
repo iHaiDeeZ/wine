@@ -1717,6 +1717,7 @@ void WINAPI IoDeleteDevice( DEVICE_OBJECT *device )
         DEVICE_RELATIONS *children;
         unsigned int i;
 
+        pnp_manager_forget_device( device );
         while (*prev && *prev != device) prev = &(*prev)->NextDevice;
         if (*prev) *prev = (*prev)->NextDevice;
         if ((children = wine_device->children))
