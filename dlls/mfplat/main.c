@@ -1611,6 +1611,7 @@ HRESULT WINAPI MFShutdown(void)
     TRACE("\n");
 
     RtwqShutdown();
+    free_spare_buffers();
 
     return S_OK;
 }

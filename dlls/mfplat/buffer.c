@@ -43,6 +43,8 @@ struct buffer
     LONG refcount;
 
     BYTE *data;
+    void *allocation;
+    SIZE_T allocation_size;
     DWORD max_length;
     DWORD current_length;
 
@@ -102,6 +104,92 @@ static void copy_image_imc1(BYTE *dest, LONG dest_stride, const BYTE *src, LONG 
 static void copy_image_imc2(BYTE *dest, LONG dest_stride, const BYTE *src, LONG src_stride, DWORD width, DWORD lines)
 {
     MFCopyImage(dest, dest_stride / 2, src, src_stride / 2, width / 2, lines);
+}
+
+/* WinePS4 (v01.57): a video's pictures each get a buffer or two of their own, of some MiB. That size goes to the kernel
+ * and back each time, and every page of it is a fault when it is first written: more time than the pictures' copies.
+ * The last few are kept for the next ones of the same size, until MFShutdown(). WINEPS4_MEDIA_DIRECT=0 (Settings >
+ * Videos' pictures copied less): as before. */
+#define SPARE_MIN (512 * 1024)
+#define SPARE_MAX (8 * 1024 * 1024)
+
+static struct
+{
+    SRWLOCK lock;
+    struct
+    {
+        void *memory;
+        SIZE_T size;
+    } entries[4];
+    unsigned int next;
+} spare = { SRWLOCK_INIT };
+
+static BOOL is_spare_size(SIZE_T size)
+{
+    static int on = -1;
+    WCHAR setting[4];
+
+    if (size < SPARE_MIN || size > SPARE_MAX)
+        return FALSE;
+    if (on < 0)
+        on = !(GetEnvironmentVariableW(L"WINEPS4_MEDIA_DIRECT", setting, ARRAY_SIZE(setting)) == 1 && setting[0] == '0');
+    return on;
+}
+
+static void *alloc_buffer_memory(SIZE_T size)
+{
+    void *memory = NULL;
+    unsigned int i;
+
+    if (is_spare_size(size))
+    {
+        AcquireSRWLockExclusive(&spare.lock);
+        for (i = 0; i < ARRAY_SIZE(spare.entries) && !memory; ++i)
+        {
+            if (spare.entries[i].memory && spare.entries[i].size == size)
+            {
+                memory = spare.entries[i].memory;
+                spare.entries[i].memory = NULL;
+            }
+        }
+        ReleaseSRWLockExclusive(&spare.lock);
+        if (memory)
+            return memset(memory, 0, size);
+    }
+    return calloc(1, size);
+}
+
+static void free_buffer_memory(void *memory, SIZE_T size)
+{
+    unsigned int i;
+    void *old;
+
+    if (memory && is_spare_size(size))
+    {
+        AcquireSRWLockExclusive(&spare.lock);
+        for (i = 0; i < ARRAY_SIZE(spare.entries) && spare.entries[i].memory; ++i) ;
+        if (i == ARRAY_SIZE(spare.entries))
+            i = spare.next++ % ARRAY_SIZE(spare.entries);
+        old = spare.entries[i].memory;
+        spare.entries[i].memory = memory;
+        spare.entries[i].size = size;
+        ReleaseSRWLockExclusive(&spare.lock);
+        memory = old;
+    }
+    free(memory);
+}
+
+void free_spare_buffers(void)
+{
+    unsigned int i;
+
+    AcquireSRWLockExclusive(&spare.lock);
+    for (i = 0; i < ARRAY_SIZE(spare.entries); ++i)
+    {
+        free(spare.entries[i].memory);
+        spare.entries[i].memory = NULL;
+    }
+    ReleaseSRWLockExclusive(&spare.lock);
 }
 
 static inline struct buffer *impl_from_IMFMediaBuffer(IMFMediaBuffer *iface)
@@ -173,7 +261,7 @@ static ULONG WINAPI memory_buffer_Release(IMFMediaBuffer *iface)
         }
         DeleteCriticalSection(&buffer->cs);
         free(buffer->_2d.linear_buffer);
-        _aligned_free(buffer->data);
+        free_buffer_memory(buffer->allocation, buffer->allocation_size);
         free(buffer);
     }
 
@@ -1350,9 +1438,10 @@ static HRESULT memory_buffer_init(struct buffer *buffer, DWORD max_length, DWORD
         alignment++;
     }
 
-    if (!(buffer->data = _aligned_malloc(max_length, alignment)))
+    buffer->allocation_size = (SIZE_T)max_length + alignment;
+    if (buffer->allocation_size < max_length || !(buffer->allocation = alloc_buffer_memory(buffer->allocation_size)))
         return E_OUTOFMEMORY;
-    memset(buffer->data, 0, max_length);
+    buffer->data = (BYTE *)(((ULONG_PTR)buffer->allocation + alignment - 1) & ~((ULONG_PTR)alignment - 1));
 
     buffer->IMFMediaBuffer_iface.lpVtbl = vtbl;
     buffer->refcount = 1;
