@@ -70,6 +70,9 @@
 #include "wine/condrv.h"
 #include "wine/server.h"
 #include "wine/debug.h"
+#ifdef __PS4_WINE__
+#include "wine/ps4_fastsync.h"
+#endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(process);
 
@@ -1356,13 +1359,13 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
     UNIMPLEMENTED_INFO_CLASS(ProcessHandleTracing);
 
 #ifdef __PS4_WINE__
-    case 0x5034:  /* PS4FS_INFO_CLASS (include/wine/ps4_fastsync.h): for wow64.dll's 32-bit fast waits */
+    case PS4FS_INFO_CLASS:  /* for wow64.dll's 32-bit fast waits */
         {
             extern NTSTATUS ps4_fast_sync_info( void *buf, ULONG size );
             if (handle != NtCurrentProcess()) return STATUS_INVALID_HANDLE;
             return ps4_fast_sync_info( info, size );
         }
-    case 0x5035:  /* (v01.57) PS4FS_TIMER_CLASS: for ntdll.dll's RtlQueryPerformanceCounter */
+    case PS4FS_TIMER_CLASS:  /* (v01.57) for ntdll.dll's RtlQueryPerformanceCounter */
         {
             extern NTSTATUS ps4_fast_timer_info( void *buf, ULONG size );
             if (handle != NtCurrentProcess()) return STATUS_INVALID_HANDLE;
