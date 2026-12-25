@@ -1035,7 +1035,8 @@ static NTSTATUS ps4audio_get_position( void *args )
     {
         LARGE_INTEGER stamp, freq;
         NtQueryPerformanceCounter( &stamp, &freq );
-        *qpctime = (stamp.QuadPart * (INT64)10000000) / freq.QuadPart;
+        /* (the product of the two overflows after a day of uptime, v01.57) */
+        *qpctime = stamp.QuadPart / freq.QuadPart * 10000000 + stamp.QuadPart % freq.QuadPart * 10000000 / freq.QuadPart;
     }
 
     return ps4_unlock_result( stream, &params->result, S_OK );
