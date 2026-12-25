@@ -770,6 +770,8 @@ struct scaler
     struct SwsContext *context;
     struct SwsContext *configured;
     int colorspace, src_range;
+    BYTE *room;  /* (v01.57) a picture with room behind it (write_video_frame) */
+    size_t room_size;
 };
 
 static BOOL pixel_format_is_rgb(enum AVPixelFormat format)
@@ -781,12 +783,14 @@ static BOOL pixel_format_is_rgb(enum AVPixelFormat format)
 static void scaler_free(struct scaler *scaler)
 {
     sws_freeContext(scaler->context);
+    free(scaler->room);
     memset(scaler, 0, sizeof(*scaler));
 }
 
 /* Write a picture into a raw video buffer of format/width/height: the picture goes top-left
- * (bottom-left in memory when flipped), scaled to pic_width x pic_height, padding black. */
-static NTSTATUS write_video_frame(struct scaler *scaler, const AVFrame *src, wg_video_format format,
+ * (bottom-left in memory when flipped), scaled to pic_width x pic_height, padding black.
+ * swscale may write past each row's end, past the last one's too (see write_video_frame). */
+static NTSTATUS write_picture(struct scaler *scaler, const AVFrame *src, wg_video_format format,
         unsigned int width, unsigned int height, unsigned int pic_width, unsigned int pic_height,
         BOOL flip, BOOL nv12_stride2, BYTE *dst, UINT32 capacity, UINT32 *size)
 {
@@ -858,6 +862,42 @@ static NTSTATUS write_video_frame(struct scaler *scaler, const AVFrame *src, wg_
     }
 
     sws_scale(scaler->context, (const uint8_t *const *)src->data, src->linesize, 0, src->height, planes, strides);
+    return STATUS_SUCCESS;
+}
+
+static BOOL grow_buffer(BYTE **buffer, size_t *capacity, size_t size);
+
+/* As write_picture, and nothing outside the buffer. (v01.57) swscale writes 16 to 64 pixels at a time: with a width that
+ * is no multiple, up to 32 bytes past the last row's end (an 854 wide YUY2 or RGB32 picture's), into whatever is behind
+ * the reader's buffer, and over the starts of the rows already written when the picture is flipped. Such a picture is
+ * made in a buffer of our own and copied. */
+static NTSTATUS write_video_frame(struct scaler *scaler, const AVFrame *src, wg_video_format format,
+        unsigned int width, unsigned int height, unsigned int pic_width, unsigned int pic_height,
+        BOOL flip, BOOL nv12_stride2, BYTE *dst, UINT32 capacity, UINT32 *size)
+{
+    struct video_layout layout;
+    unsigned int i, y;
+    NTSTATUS status;
+
+    if (!(pic_width && pic_width <= width ? pic_width % 64 : width % 64)
+            || !video_layout_init(&layout, format, width, height, nv12_stride2) || layout.size > capacity)
+        return write_picture(scaler, src, format, width, height, pic_width, pic_height, flip, nv12_stride2, dst,
+                capacity, size);
+
+    if (!grow_buffer(&scaler->room, &scaler->room_size, (size_t)layout.size + 256))
+        return STATUS_NO_MEMORY;
+    if ((status = write_picture(scaler, src, format, width, height, pic_width, pic_height, FALSE, nv12_stride2,
+            scaler->room, layout.size, size)))
+        return status;
+    if (!flip)
+    {
+        memcpy(dst, scaler->room, layout.size);
+        return STATUS_SUCCESS;
+    }
+    for (i = 0; i < layout.planes; ++i)
+        for (y = 0; y < layout.rows[i]; ++y)
+            memcpy(dst + layout.offset[i] + (size_t)layout.stride[i] * (layout.rows[i] - 1 - y),
+                    scaler->room + layout.offset[i] + (size_t)layout.stride[i] * y, layout.stride[i]);
     return STATUS_SUCCESS;
 }
 
@@ -1977,6 +2017,13 @@ struct wg_parser_stream
     size_t buffer_capacity;
     BOOL has_buffer;
     struct wg_parser_buffer info;
+    /* (v01.57) the buffer is a decoded picture not written out yet: it is when its reader takes it, straight into the
+     * reader's memory (it went by way of this buffer: 3 MiB more to copy for each 1080p picture) */
+    BOOL picture_held;
+    AVFrame *picture;
+    wg_video_format picture_format;
+    unsigned int picture_width, picture_height;
+    BOOL picture_flip;
 
     UINT64 duration;
     char *tags[WG_PARSER_TAG_COUNT];
@@ -2330,10 +2377,28 @@ static void decoded_format(const AVStream *st, struct wg_format *format)
     }
 }
 
+/* the buffer is done with */
+static void stream_drop_buffer(struct wg_parser_stream *stream)
+{
+    stream->has_buffer = FALSE;
+    if (stream->picture_held)
+        av_frame_unref(stream->picture);
+    stream->picture_held = FALSE;
+}
+
+static NTSTATUS stream_write_picture(struct wg_parser_stream *stream, BYTE *dst, size_t capacity)
+{
+    UINT32 size;
+
+    return write_video_frame(&stream->scaler, stream->picture, stream->picture_format, stream->picture_width,
+            stream->picture_height, stream->picture_width, stream->picture_height, stream->picture_flip, FALSE,
+            dst, MEDIA_MIN(capacity, (size_t)UINT_MAX), &size);
+}
+
 static void stream_reset(struct wg_parser_stream *stream)
 {
     queue_clear(&stream->queue);
-    stream->has_buffer = FALSE;
+    stream_drop_buffer(stream);
     stream->eos = FALSE;
     stream->eof_sent = FALSE;
     if (stream->codec)
@@ -2350,6 +2415,7 @@ static void stream_free(struct wg_parser_stream *stream)
     queue_clear(&stream->queue);
     avcodec_free_context(&stream->codec);
     av_frame_free(&stream->frame);
+    av_frame_free(&stream->picture);
     scaler_free(&stream->scaler);
     audio_conv_reset(&stream->conv);
     av_channel_layout_uninit(&stream->out_audio.layout);
@@ -2497,6 +2563,17 @@ static int stream_packet_to_buffer(struct wg_parser_stream *stream, AVPacket *pa
     return 1;
 }
 
+/* (v01.57) Settings > Videos' pictures copied less (WINEPS4_MEDIA_DIRECT=0, dlls/mfplat/buffer.c too: as before) */
+static BOOL pictures_direct(void)
+{
+    static int on = -1;
+    const char *setting;
+
+    if (on < 0)
+        on = !(setting = getenv("WINEPS4_MEDIA_DIRECT")) || strcmp(setting, "0");
+    return on;
+}
+
 static int stream_frame_to_buffer(struct wg_parser_stream *stream)
 {
     struct wg_parser *parser = stream->parser;
@@ -2526,8 +2603,23 @@ static int stream_frame_to_buffer(struct wg_parser_stream *stream)
         if (parser->has_stop && pts != AV_NOPTS_VALUE && pts >= parser->stop_time)
             return -1;
 
-        if (!video_layout_init(&layout, format, width, height, FALSE)
-                || !grow_buffer(&stream->buffer, &stream->buffer_capacity, layout.size))
+        if (!video_layout_init(&layout, format, width, height, FALSE))
+            return 0;
+        /* (v01.57: a picture swscale can convert is kept as decoded until it is asked for) */
+        if (pictures_direct() && (stream->picture || (stream->picture = av_frame_alloc()))
+                && video_format_to_av(format) != AV_PIX_FMT_NONE && sws_isSupportedInput(frame->format) && sws_isSupportedOutput(video_format_to_av(format)))
+        {
+            av_frame_unref(stream->picture);
+            av_frame_move_ref(stream->picture, frame);
+            stream->picture_held = TRUE;
+            stream->picture_format = format;
+            stream->picture_width = width;
+            stream->picture_height = height;
+            stream->picture_flip = flip;
+            stream_set_buffer(stream, pts, duration, !(stream->picture->flags & AV_FRAME_FLAG_KEY), layout.size);
+            return 1;
+        }
+        if (!grow_buffer(&stream->buffer, &stream->buffer_capacity, layout.size))
             return 0;
         if (write_video_frame(&stream->scaler, frame, format, width, height, width, height, flip, FALSE,
                 stream->buffer, stream->buffer_capacity, &size))
@@ -2906,7 +2998,7 @@ static NTSTATUS wg_parser_stream_disable(void *args)
 
     pthread_mutex_lock(&parser->mutex);
     stream->enabled = FALSE;
-    stream->has_buffer = FALSE;
+    stream_drop_buffer(stream);
     queue_clear(&stream->queue);
     stream->st->discard = AVDISCARD_ALL;
     pthread_mutex_unlock(&parser->mutex);
@@ -2961,6 +3053,25 @@ static NTSTATUS wg_parser_stream_copy_buffer(void *args)
         pthread_mutex_unlock(&parser->mutex);
         return VFW_E_WRONG_STATE;
     }
+    if (stream->picture_held)
+    {
+        NTSTATUS status;
+
+        if (!params->offset && params->size == stream->info.size)  /* all of it, as it is asked for mostly */
+        {
+            status = stream_write_picture(stream, params->data, params->size);
+            pthread_mutex_unlock(&parser->mutex);
+            return status ? E_FAIL : S_OK;
+        }
+        if (!grow_buffer(&stream->buffer, &stream->buffer_capacity, stream->info.size)
+                || stream_write_picture(stream, stream->buffer, stream->buffer_capacity))
+        {
+            pthread_mutex_unlock(&parser->mutex);
+            return E_FAIL;
+        }
+        av_frame_unref(stream->picture);
+        stream->picture_held = FALSE;
+    }
     memcpy(params->data, stream->buffer + params->offset, params->size);
     pthread_mutex_unlock(&parser->mutex);
     return S_OK;
@@ -2972,7 +3083,7 @@ static NTSTATUS wg_parser_stream_release_buffer(void *args)
     struct wg_parser *parser = stream->parser;
 
     pthread_mutex_lock(&parser->mutex);
-    stream->has_buffer = FALSE;
+    stream_drop_buffer(stream);
     pthread_mutex_unlock(&parser->mutex);
     return S_OK;
 }
