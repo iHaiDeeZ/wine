@@ -3494,7 +3494,10 @@ NTSTATUS WINAPI NtQueryInformationAtom( RTL_ATOM atom, ATOM_INFORMATION_CLASS cl
 
 union tid_alert_entry
 {
-#ifdef USE_FUTEX
+#ifdef __PS4_WINE__
+    LONG futex;    /* (ps4_alert_futex) */
+    HANDLE event;  /* (or as before v01.57) */
+#elif defined(USE_FUTEX)
     LONG futex;
 #elif defined(HAVE_KQUEUE)
     int kq;
@@ -3502,6 +3505,84 @@ union tid_alert_entry
     HANDLE event;
 #endif
 };
+
+#ifdef __PS4_WINE__
+/* (v01.57) A thread's alert, which every critical section, SRW lock, condition variable and WaitOnAddress sleeps
+ * on, is a word of ours and the kernel's _umtx_op on it. It was an event until v01.56, whose handle is in the
+ * program's own table: a program that closes one of its handles twice (Windows lets it) could close it, and the
+ * thread it was of never woke again. It also took the fast waits' one lock and a wait block each time. A thread
+ * looks at its word each second by itself. Settings > Diagnostics > Direct thread alerts (WINEPS4_ALERT_FUTEX=0:
+ * events). */
+static int ps4_alert_futex_on = -1;  /* (known before a first block of words is there) */
+
+static BOOL ps4_alert_futex(void)
+{
+    return ps4_alert_futex_on > 0;
+}
+
+/* word: in the first block, 0. Does the kernel take this memory's words? (A wait for a word that has another
+ * value comes back at once.) If not, each wait would look every millisecond instead of sleeping: events then */
+static void ps4_alert_futex_init( LONG *word )
+{
+    const char *env = getenv( "WINEPS4_ALERT_FUTEX" );
+    struct ps4fs_timespec ts = { 0, 1000000 };
+    long long wait, wake;
+
+    if (env && !strcmp( env, "0" ))
+    {
+        ps4_alert_futex_on = 0;
+        return;
+    }
+    wait = ps4fs_syscall( PS4FS_SYS_umtx_op, (long long)(ULONG_PTR)word, PS4FS_UMTX_WAIT_UINT, 1, 0, (long long)(ULONG_PTR)&ts );
+    wake = ps4fs_syscall( PS4FS_SYS_umtx_op, (long long)(ULONG_PTR)word, PS4FS_UMTX_WAKE, 1, 0, 0 );
+    if (wait < 0 || wake < 0)
+        fprintf( stderr, "wineps4: thread alerts: the kernel refuses to wait on their memory (%d, %d): on events, as before\n",
+                 (int)wait, (int)wake );
+    ps4_alert_futex_on = wait >= 0 && wake >= 0;
+}
+
+static void ps4_alert( LONG *futex )
+{
+    if (!InterlockedExchange( futex, 1 )) ps4fs_wake( futex, 1 );
+}
+
+static NTSTATUS ps4_wait_alert( LONG *futex, const LARGE_INTEGER *timeout )
+{
+    ULONGLONG now, end = 0;
+    LARGE_INTEGER counter;
+
+    if (timeout && timeout->QuadPart == TIMEOUT_INFINITE) timeout = NULL;
+    if (InterlockedExchange( futex, 0 )) return STATUS_ALERTED;
+    if (timeout && timeout->QuadPart < 0)
+    {
+        NtQueryPerformanceCounter( &counter, NULL );
+        end = counter.QuadPart - timeout->QuadPart;
+    }
+    for (;;)
+    {
+        struct ps4fs_timespec ts = { 1, 0 };
+        long long ret;
+
+        if (timeout)
+        {
+            NtQueryPerformanceCounter( &counter, NULL );  /* (100 ns, as the timeouts) */
+            now = counter.QuadPart;
+            if (timeout->QuadPart >= 0)
+            {
+                NtQuerySystemTime( &counter );
+                now = counter.QuadPart;
+                end = timeout->QuadPart;
+            }
+            if (now >= end) return InterlockedExchange( futex, 0 ) ? STATUS_ALERTED : STATUS_TIMEOUT;
+            if (end - now < TICKSPERSEC) ts.sec = 0, ts.nsec = (end - now) * 100;
+        }
+        ret = ps4fs_syscall( PS4FS_SYS_umtx_op, (long long)(ULONG_PTR)futex, PS4FS_UMTX_WAIT_UINT, 0, 0,
+                             (long long)(ULONG_PTR)&ts );
+        if (InterlockedExchange( futex, 0 )) return STATUS_ALERTED;
+        if (ret && ret != -ETIMEDOUT && ret != -EINTR) usleep( 1000 );  /* (never seen) */
+    }
+}
+#endif
 
 #define TID_ALERT_BLOCK_SIZE (65536 / sizeof(union tid_alert_entry))
 static union tid_alert_entry *tid_alert_blocks[4096];
@@ -3537,12 +3618,18 @@ static union tid_alert_entry *get_tid_alert_entry( HANDLE tid )
         static const size_t size = TID_ALERT_BLOCK_SIZE * sizeof(union tid_alert_entry);
         void *ptr = anon_mmap_alloc( size, PROT_READ | PROT_WRITE );
         if (ptr == MAP_FAILED) return NULL;
+#ifdef __PS4_WINE__
+        if (ps4_alert_futex_on < 0) ps4_alert_futex_init( ptr );
+#endif
         if (InterlockedCompareExchangePointer( (void **)&tid_alert_blocks[block_idx], ptr, NULL ))
             munmap( ptr, size ); /* someone beat us to it */
     }
 
     entry = &tid_alert_blocks[block_idx][idx % TID_ALERT_BLOCK_SIZE];
 
+#ifdef __PS4_WINE__
+    if (ps4_alert_futex()) return entry;
+#endif
 #ifdef USE_FUTEX
     return entry;
 #elif defined(HAVE_KQUEUE)
@@ -3621,6 +3708,13 @@ NTSTATUS WINAPI NtAlertThreadByThreadId( HANDLE tid )
 
     if (!entry) return STATUS_INVALID_CID;
 
+#ifdef __PS4_WINE__
+    if (ps4_alert_futex())
+    {
+        ps4_alert( &entry->futex );
+        return STATUS_SUCCESS;
+    }
+#endif
 #ifdef USE_FUTEX
     {
         LONG *futex = &entry->futex;
@@ -3683,6 +3777,9 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
 
     if (!entry) return STATUS_INVALID_CID;
 
+#ifdef __PS4_WINE__
+    if (ps4_alert_futex()) return ps4_wait_alert( &entry->futex, timeout );
+#endif
 #ifdef USE_FUTEX
     {
         LONG *futex = &entry->futex;
