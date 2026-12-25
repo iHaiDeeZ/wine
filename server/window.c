@@ -486,6 +486,13 @@ static void set_property( struct window *win, atom_t atom, lparam_t data, enum p
         }
         if (win->properties[i].atom == atom)
         {
+            /* (v01.57) Not in Wine: the entry holds a reference only while it is a string, also when it was
+             * set the other way before (else its removal took a reference that belongs to the program) */
+            if (type != win->properties[i].type)
+            {
+                if (type == PROP_TYPE_STRING && !grab_atom( table, atom )) return;
+                if (type != PROP_TYPE_STRING) release_atom( table, atom );
+            }
             win->properties[i].type = type;
             win->properties[i].data = data;
             return;
