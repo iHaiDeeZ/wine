@@ -1362,6 +1362,12 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
             if (handle != NtCurrentProcess()) return STATUS_INVALID_HANDLE;
             return ps4_fast_sync_info( info, size );
         }
+    case 0x5035:  /* (v01.57) PS4FS_TIMER_CLASS: for ntdll.dll's RtlQueryPerformanceCounter */
+        {
+            extern NTSTATUS ps4_fast_timer_info( void *buf, ULONG size );
+            if (handle != NtCurrentProcess()) return STATUS_INVALID_HANDLE;
+            return ps4_fast_timer_info( info, size );
+        }
 #endif
 
     case ProcessBasicInformation:

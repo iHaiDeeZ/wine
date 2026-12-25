@@ -564,6 +564,41 @@ extern int ps4ns_pe_info( struct ps4fs_info *info );
 extern unsigned long long ps4ns_tsc_frequency( void );
 static inline ULONGLONG monotonic_counter(void);
 
+/* (v01.17) the performance counter as a line through the CPU's time stamp counter. (v01.57: the closest of a few
+ * readings, so that a thread switched away between the two clocks doesn't put the counters out of step.) */
+static void ps4_fast_timer( unsigned long long *tsc_base, unsigned long long *ticks_base, unsigned long long *tsc_mul )
+{
+    unsigned long long freq = ps4ns_tsc_frequency(), t0, t1, best = ~0ull;
+    ULONGLONG ticks;
+    int i;
+
+    *tsc_mul = 0;
+    if (freq < 1000000) return;
+    for (i = 0; i < 8; i++)
+    {
+        t0 = ps4fs_rdtsc();
+        ticks = monotonic_counter();
+        t1 = ps4fs_rdtsc();
+        if (t1 - t0 >= best) continue;
+        best = t1 - t0;
+        *tsc_base = t0 + (t1 - t0) / 2;
+        *ticks_base = ticks;
+    }
+    *tsc_mul = (10000000ull << 32) / freq;
+}
+
+/* (v01.57) NtQueryInformationProcess( PS4FS_TIMER_CLASS ): that line for 64-bit programs' ntdll.dll */
+NTSTATUS ps4_fast_timer_info( void *buf, ULONG size )
+{
+    struct ps4fs_timer *timer = buf;
+    const char *env = getenv( "WINEPS4_FAST_QPC" );
+
+    if (size != sizeof(*timer)) return STATUS_INFO_LENGTH_MISMATCH;
+    memset( timer, 0, sizeof(*timer) );
+    if (!env || strcmp( env, "0" )) ps4_fast_timer( &timer->tsc_base, &timer->ticks_base, &timer->tsc_mul );
+    return STATUS_SUCCESS;
+}
+
 /* (v01.14) NtQueryInformationProcess( PS4FS_INFO_CLASS ): the fast waits' table and this cache, for wow64.dll's
  * 32-bit fast path (dlls/wow64/sync.c), which reads the cache's entries without taking references: the
  * table's numbers carry a generation, so an object gone since is seen as gone */
@@ -581,23 +616,8 @@ NTSTATUS ps4_fast_sync_info( void *buf, ULONG size )
     info->cache = (void **)inproc_sync_cache;
     info->cache_block = INPROC_SYNC_CACHE_BLOCK_SIZE;
     info->cache_entries = INPROC_SYNC_CACHE_ENTRIES;
-    if (info->tsc_mul)  /* (v01.17: ps4ns_pe_info says the timer is wanted) the counter's zero, read between two TSC reads */
-    {
-        unsigned long long freq = ps4ns_tsc_frequency(), t0, t1;
-        ULONGLONG ticks;
-
-        if (freq < 1000000)
-            info->tsc_mul = 0;
-        else
-        {
-            t0 = ps4fs_rdtsc();
-            ticks = monotonic_counter();
-            t1 = ps4fs_rdtsc();
-            info->tsc_base = t0 + (t1 - t0) / 2;
-            info->ticks_base = ticks;
-            info->tsc_mul = (10000000ull << 32) / freq;
-        }
-    }
+    if (info->tsc_mul)  /* (v01.17: ps4ns_pe_info says the timer is wanted) */
+        ps4_fast_timer( &info->tsc_base, &info->ticks_base, &info->tsc_mul );
     return STATUS_SUCCESS;
 }
 #endif

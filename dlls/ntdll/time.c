@@ -38,6 +38,9 @@
 #include "wine/exception.h"
 #include "wine/debug.h"
 #include "ntdll_misc.h"
+#if defined(__x86_64__) && !defined(__arm64ec__)
+#include "wine/ps4_fastsync.h"
+#endif
 
 WINE_DEFAULT_DEBUG_CHANNEL(ntdll);
 
@@ -377,11 +380,46 @@ LONGLONG WINAPI RtlGetSystemTimePrecise( void )
     return ret;
 }
 
+#if defined(__x86_64__) && !defined(__arm64ec__)
+/* (v01.57) What wow64.dll does for 32-bit programs since v01.17, for the 64-bit ones: the counter from the CPU's time
+ * stamp counter, with no crossing into the Unix side (Unreal Engine 4 reads it over 50,000 times a second).
+ * Settings > Fast timer (WINEPS4_FAST_QPC=0: off). */
+static struct ps4fs_timer fast_timer;
+static volatile LONG fast_timer_state;  /* 0: not asked yet; 1: on; -1: off */
+
+static BOOL init_fast_timer(void)
+{
+    struct ps4fs_timer timer;
+
+    if (NtQueryInformationProcess( NtCurrentProcess(), (PROCESSINFOCLASS)PS4FS_TIMER_CLASS, &timer, sizeof(timer), NULL )
+        || !timer.tsc_mul)
+    {
+        fast_timer_state = -1;
+        return FALSE;
+    }
+    /* (one thread's line only: another's, taken at the same time, may differ by a tick) */
+    if (InterlockedCompareExchange( &fast_timer_state, 2, 0 )) return FALSE;
+    fast_timer = timer;
+    InterlockedExchange( &fast_timer_state, 1 );
+    return TRUE;
+}
+#endif
+
 /******************************************************************************
  *  RtlQueryPerformanceCounter   [NTDLL.@]
  */
 BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter )
 {
+#if defined(__x86_64__) && !defined(__arm64ec__)
+    if (fast_timer_state == 1 || (!fast_timer_state && init_fast_timer()))
+    {
+        long long d = ps4fs_rdtsc() - fast_timer.tsc_base;
+
+        if (d < 0) d = 0;
+        counter->QuadPart = fast_timer.ticks_base + (unsigned long long)(((unsigned __int128)d * fast_timer.tsc_mul) >> 32);
+        return TRUE;
+    }
+#endif
     NtQueryPerformanceCounter( counter, NULL );
     return TRUE;
 }

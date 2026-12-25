@@ -18,6 +18,8 @@
 /* the private NtQueryInformationProcess class wow64.dll asks the table's place with (v01.57: 0x5034 before,
  * so that a wow64.dll of an older package, which knows the older lock word, gets no fast path) */
 #define PS4FS_INFO_CLASS 0x5035
+/* (v01.57) the one ntdll.dll itself asks for the timer below with (struct ps4fs_timer), fast waits or not */
+#define PS4FS_TIMER_CLASS 0x5036
 
 enum { PS4FS_FREE, PS4FS_SEM, PS4FS_MUTEX, PS4FS_EVENT };
 
@@ -84,6 +86,12 @@ struct ps4fs_info
     unsigned long long tsc_base, ticks_base, tsc_mul;
     unsigned int       yield;          /* (v01.17) yields straight to the kernel */
     unsigned int       pad2;
+};
+
+/* (v01.57) the same counter for 64-bit programs (dlls/ntdll/time.c); tsc_mul 0: off */
+struct ps4fs_timer
+{
+    unsigned long long tsc_base, ticks_base, tsc_mul;
 };
 
 /* --- the kernel --- */
