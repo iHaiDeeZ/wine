@@ -13,10 +13,11 @@
 #define PS4FS_WAITS      2048         /* wait blocks: threads waiting at once */
 #define PS4FS_MAX_WAIT   64
 #define PS4FS_ID_BASE    0x40000000
-#define PS4FS_MAGIC      0x4e53594f   /* (v01.14: a 64-bit lock word) */
+#define PS4FS_MAGIC      0x4e535950   /* (v01.57: the lock word names its holder's process) */
 
-/* the private NtQueryInformationProcess class wow64.dll asks the table's place with */
-#define PS4FS_INFO_CLASS 0x5034
+/* the private NtQueryInformationProcess class wow64.dll asks the table's place with (v01.57: 0x5034 before,
+ * so that a wow64.dll of an older package, which knows the older lock word, gets no fast path) */
+#define PS4FS_INFO_CLASS 0x5035
 
 enum { PS4FS_FREE, PS4FS_SEM, PS4FS_MUTEX, PS4FS_EVENT };
 
@@ -42,7 +43,7 @@ struct ps4fs_wait
     unsigned int alert;            /* 0: none */
     unsigned int result;           /* the index met (count: the alert) */
     unsigned int abandoned;
-    unsigned int pad;
+    unsigned int serial;           /* (v01.57) moves on when wineserver frees the block for its thread */
     unsigned int objs[PS4FS_MAX_WAIT];
 };
 
@@ -51,9 +52,10 @@ struct ps4fs_head
     unsigned int magic;
     volatile unsigned int lock_waiters;  /* threads sleeping for the lock */
     /* low 32 bits: who holds it (0: nobody; a Unix thread: its kernel thread id; wow64.dll: 0x80000000 |
-     * its Windows thread id); high 32 bits: signals that came while it was held (sent again at the unlock) */
+     * its Windows thread id); above them: PS4FS_LOCK_PID, its process, and PS4FS_LOCK_SIG, signals that came
+     * while it was held (sent again at the unlock) */
     volatile unsigned long long lock;
-    volatile int lock_pid;
+    unsigned int n_healed;          /* (v01.57; since the table was made) waits a lost wake-up had left asleep */
     unsigned int next_slot;         /* where the search for a free slot starts */
     unsigned int used;              /* objects in use */
     unsigned int head, tail;        /* the list of waiting blocks */
@@ -61,7 +63,9 @@ struct ps4fs_head
     /* counts for the request profile (since the last report) */
     volatile unsigned int n_ops, n_waits, n_slept, n_woken, n_slices, n_full, n_quick, n_pe, n_pe_quick;
     volatile unsigned int n_pe_qpc, n_pe_yield;  /* (v01.17) wow64.dll's timer reads and yields */
-    unsigned int pad[1024 - 21];
+    unsigned int n_broken;          /* (v01.57; since the table was made) times the lock was taken from a dead process */
+    int server_pid;                 /* (v01.57) wineserver's process, which lives as long as the table */
+    unsigned int pad[1024 - 23];
 };
 
 /* what wow64.dll is told (PS4FS_INFO_CLASS); head NULL: no fast path */
@@ -85,6 +89,7 @@ struct ps4fs_info
 /* --- the kernel --- */
 
 /* (long long, not long: wow64.dll is a Windows DLL, where long is 32 bits) */
+#ifndef PS4FS_TEST  /* (tests/fastsync.c has its own) */
 static inline long long ps4fs_syscall( long long number, long long a, long long b, long long c, long long d, long long e )
 {
     register long long r10 __asm__( "r10" ) = d;
@@ -110,6 +115,7 @@ static inline long long ps4fs_syscall( long long number, long long a, long long 
 #endif
     return failed ? -ret : ret;  /* (failed: minus the error number) */
 }
+#endif
 
 #define PS4FS_SYS_kill          37
 #define PS4FS_SYS_thr_self      432
@@ -137,16 +143,76 @@ static inline void ps4fs_wake( volatile void *addr, int count )
 
 /* --- the table's lock --- */
 
-static inline void ps4fs_lock( struct ps4fs_head *h, unsigned int me, int pid )
+/* (v01.57) The lock word's high half: 24 bits of its holder's process id, and the signals that came while it
+ * was held: only SIGINT, SIGQUIT and SIGUSR1 are put off (dlls/ntdll/unix/signal_x86_64.c). Until v01.56 the
+ * process id was a field of its own, written after the lock was taken and cleared before it was given back: a
+ * process killed in between (a crash, a game closed in the Task Manager) left a lock no one knew the holder
+ * of, and every program and wineserver waited for it for good. */
+#define PS4FS_LOCK_PID( pid )  ((unsigned long long)((pid) & 0xffffff) << 32)
+#define PS4FS_PID_OF( lock )   ((int)(((lock) >> 32) & 0xffffff))
+
+static inline unsigned long long ps4fs_lock_sig( int sig )
 {
-    unsigned long long cur;
+    return sig == 2 ? 1ull << 56 : sig == 3 ? 1ull << 57 : sig == 30 ? 1ull << 58 : 0;
+}
+
+/* Has the process ended? The kernel says "no such process" of one it doesn't let this process see, too (in
+ * another jail): only a process that sees wineserver's, which lives, can tell. The others leave it to wineserver. */
+static inline int ps4fs_process_gone( const struct ps4fs_head *h, int pid )
+{
+    return pid && ps4fs_syscall( PS4FS_SYS_kill, pid, 0, 0, 0, 0 ) == -PS4FS_ESRCH &&
+           h->server_pid && ps4fs_syscall( PS4FS_SYS_kill, h->server_pid, 0, 0, 0, 0 ) != -PS4FS_ESRCH;
+}
+
+static inline int ps4fs_try_meet( struct ps4fs_head *h, struct ps4fs_obj *objs, struct ps4fs_wait *waits,
+                                  struct ps4fs_wait *w, int wake );
+
+/* (v01.57) the lock was taken from a process that died holding it, anywhere in the middle of its work: the list
+ * of waiting blocks is made again from the blocks themselves (in the order they were given out), without that
+ * process's, and those that can be met are */
+static __attribute__((noinline,unused)) void ps4fs_repair( struct ps4fs_head *h, int dead )
+{
+    struct ps4fs_obj *objs = (struct ps4fs_obj *)(h + 1);
+    struct ps4fs_wait *waits = (struct ps4fs_wait *)(objs + PS4FS_SLOTS), *w;
+    unsigned int i, k, next;
+
+    h->n_broken++;
+    h->head = h->tail = 0;
+    for (k = 0; k < PS4FS_WAITS; k++)
+    {
+        i = (h->next_wait + k) % PS4FS_WAITS;
+        w = &waits[i];
+        if (!w->used) continue;
+        if (w->pid == dead)
+        {
+            w->serial++;
+            w->used = 0;
+            continue;
+        }
+        if (w->state) continue;  /* (met: its thread is about to see it) */
+        w->next = 0;
+        w->prev = h->tail;
+        if (h->tail) waits[h->tail - 1].next = i + 1; else h->head = i + 1;
+        h->tail = i + 1;
+    }
+    for (i = h->head; i; i = next)
+    {
+        next = waits[i - 1].next;
+        ps4fs_try_meet( h, objs, waits, &waits[i - 1], 1 );
+    }
+}
+
+static inline void ps4fs_lock( struct ps4fs_head *h, unsigned int tid, int pid )
+{
+    const unsigned long long me = PS4FS_LOCK_PID( pid ) | tid;
+    unsigned long long cur, last = 0;
     unsigned int i, slept = 0;
 
-    if (__sync_bool_compare_and_swap( &h->lock, 0, me )) goto got;
+    if (__sync_bool_compare_and_swap( &h->lock, 0, me )) return;
     for (i = 0; i < 100; i++)
     {
         __builtin_ia32_pause();
-        if (!h->lock && __sync_bool_compare_and_swap( &h->lock, 0, me )) goto got;
+        if (!h->lock && __sync_bool_compare_and_swap( &h->lock, 0, me )) return;
     }
     __sync_fetch_and_add( &h->lock_waiters, 1 );
     for (;;)
@@ -158,17 +224,34 @@ static inline void ps4fs_lock( struct ps4fs_head *h, unsigned int me, int pid )
             continue;
         }
         ps4fs_syscall( PS4FS_SYS_umtx_op, (long long)&h->lock, PS4FS_UMTX_WAIT, (long long)cur, 0, (long long)&ts );
-        if (++slept == 100)  /* 2 s: has its holder's process died? */
+        if (cur != last) last = cur, slept = 0;
+        if (++slept >= 25)  /* the same holder for 0.5 s: has its process died? (0.5 s: killed ones are reaped) */
         {
-            int holder = h->lock_pid;
             slept = 0;
-            if (holder && holder != pid && ps4fs_syscall( PS4FS_SYS_kill, holder, 0, 0, 0, 0 ) == -PS4FS_ESRCH)
-                __sync_bool_compare_and_swap( &h->lock, cur, 0 );
+            if (PS4FS_PID_OF( cur ) != (pid & 0xffffff) && ps4fs_process_gone( h, PS4FS_PID_OF( cur ) ) &&
+                __sync_bool_compare_and_swap( &h->lock, cur, me ))
+            {
+                ps4fs_repair( h, PS4FS_PID_OF( cur ) );
+                break;
+            }
         }
     }
     __sync_fetch_and_sub( &h->lock_waiters, 1 );
-got:
-    h->lock_pid = pid;
+}
+
+/* a signal for the thread that holds the lock (holder: as it took it): 1 if it does, the signal noted */
+static inline int ps4fs_note_signal( struct ps4fs_head *h, unsigned int holder, int pid, int sig )
+{
+    const unsigned long long bit = ps4fs_lock_sig( sig );
+    unsigned long long cur;
+
+    if (!holder || !bit) return 0;
+    for (;;)
+    {
+        cur = h->lock;
+        if ((unsigned int)cur != holder || PS4FS_PID_OF( cur ) != (pid & 0xffffff)) return 0;
+        if (__sync_bool_compare_and_swap( &h->lock, cur, cur | bit )) return 1;
+    }
 }
 
 /* returns the signals that came while it was held (bit n: signal n) */
@@ -176,10 +259,11 @@ static inline unsigned int ps4fs_unlock( struct ps4fs_head *h )
 {
     unsigned long long old;
 
-    h->lock_pid = 0;
     old = __sync_lock_test_and_set( &h->lock, 0 );  /* (xchg: a full barrier) */
     if (h->lock_waiters) ps4fs_wake( &h->lock, 1 );
-    return (unsigned int)(old >> 32);
+    if (!(old >> 56)) return 0;
+    return (old & ps4fs_lock_sig( 2 ) ? 1u << 2 : 0) | (old & ps4fs_lock_sig( 3 ) ? 1u << 3 : 0) |
+           (old & ps4fs_lock_sig( 30 ) ? 1u << 30 : 0);
 }
 
 /* --- objects (the lock held, but for ps4fs_get / ps4fs_can_take in quick looks) --- */
