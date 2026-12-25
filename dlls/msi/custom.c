@@ -558,7 +558,9 @@ UINT CDECL __wine_msi_call_dll_function(DWORD client_pid, const GUID *guid)
         {
             ERR( "Custom action (%s:%s) caused an exception: %#lx\n",
                  debugstr_w(dll), debugstr_a(proc), GetExceptionCode() );
-            r = ERROR_SUCCESS;
+            /* (v01.57) a page fault goes on as before; any other exception ended the process and with it
+             * the installation, which must not count as done now */
+            r = GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE;
         }
         __ENDTRY;
     }
