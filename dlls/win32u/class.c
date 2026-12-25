@@ -682,11 +682,9 @@ ATOM WINAPI NtUserGetClassInfoEx( HINSTANCE instance, UNICODE_STRING *name, WNDC
         }
         atom = class_shm->atom;
     }
-    if (status) return 0;
-
-    if (menu_name) *menu_name = class->menu_name;
+    if (!status && menu_name) *menu_name = class->menu_name;
     release_class_ptr( class );
-    return atom;
+    return status ? 0 : atom;
 }
 
 /***********************************************************************
