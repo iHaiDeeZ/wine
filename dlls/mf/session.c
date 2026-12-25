@@ -207,6 +207,8 @@ struct topo_node
         {
             IMFMediaSource *source;
             DWORD stream_id;
+            /* Requests made before the source sent the streams. */
+            unsigned int requests;
         } source;
         struct
         {
@@ -1040,19 +1042,36 @@ static void session_subscribe_sinks(struct media_session *session)
     session->presentation.flags |= SESSION_FLAG_SINKS_SUBSCRIBED;
 }
 
+static void session_flush_transform_node(struct topo_node *node)
+{
+    struct transform_stream *stream;
+    UINT i;
+
+    if (node->type == MF_TOPOLOGY_TRANSFORM_NODE)
+    {
+        for (i = 0; i < node->u.transform.input_count; ++i)
+        {
+            stream = &node->u.transform.inputs[i];
+            transform_stream_drop_events(stream);
+            stream->draining = FALSE; /* we're about to flush, so draining can halt */
+        }
+        IMFTransform_ProcessMessage(node->object.transform, MFT_MESSAGE_COMMAND_FLUSH, 0);
+        for (i = 0; i < node->u.transform.output_count; i++)
+        {
+            stream = &node->u.transform.outputs[i];
+            transform_stream_drop_events(stream);
+            stream->requests = 0; /* these requests might have been flushed */
+        }
+    }
+}
+
 static void session_flush_transforms(struct media_session *session)
 {
     struct topo_node *node;
-    UINT i;
 
     LIST_FOR_EACH_ENTRY(node, &session->presentation.nodes, struct topo_node, entry)
     {
-        if (node->type == MF_TOPOLOGY_TRANSFORM_NODE)
-        {
-            IMFTransform_ProcessMessage(node->object.transform, MFT_MESSAGE_COMMAND_FLUSH, 0);
-            for (i = 0; i < node->u.transform.output_count; i++)
-                node->u.transform.outputs[i].requests = 0; /* these requests might have been flushed */
-        }
+        session_flush_transform_node(node);
     }
 }
 
@@ -1079,19 +1098,13 @@ static void session_flush_sinks(struct media_session *session)
 static void session_flush_nodes(struct media_session *session)
 {
     struct topo_node *node;
-    UINT i;
 
     LIST_FOR_EACH_ENTRY(node, &session->presentation.nodes, struct topo_node, entry)
     {
         if (node->type == MF_TOPOLOGY_OUTPUT_NODE)
             IMFStreamSink_Flush(node->object.sink_stream);
-        else if (node->type == MF_TOPOLOGY_TRANSFORM_NODE)
-        {
-            for (i = 0; i < node->u.transform.output_count; ++i)
-                node->u.transform.outputs[i].requests = 0;
-
-            IMFTransform_ProcessMessage(node->object.transform, MFT_MESSAGE_COMMAND_FLUSH, 0);
-        }
+        else
+            session_flush_transform_node(node);
     }
 }
 
@@ -3044,6 +3057,12 @@ static HRESULT session_add_media_stream(struct media_session *session, IMFMediaS
 
             node->object.source_stream = stream;
             IMFMediaStream_AddRef(node->object.source_stream);
+            while (node->u.source.requests)
+            {
+                if (FAILED(hr = IMFMediaStream_RequestSample(stream, NULL)))
+                    WARN("Sample request failed, hr %#lx.\n", hr);
+                node->u.source.requests--;
+            }
             break;
         }
     }
@@ -3981,7 +4000,9 @@ static HRESULT session_request_sample_from_node(struct media_session *session, s
     switch (topo_node->type)
     {
         case MF_TOPOLOGY_SOURCESTREAM_NODE:
-            if (FAILED(hr = IMFMediaStream_RequestSample(topo_node->object.source_stream, NULL)))
+            if (!topo_node->object.source_stream)
+                topo_node->u.source.requests++;
+            else if (FAILED(hr = IMFMediaStream_RequestSample(topo_node->object.source_stream, NULL)))
                 WARN("Sample request failed, hr %#lx.\n", hr);
             break;
         case MF_TOPOLOGY_TRANSFORM_NODE:
