@@ -590,8 +590,34 @@ static HANDLE get_admin_token(void)
     return linked.LinkedToken;
 }
 
+/* WinePS4 (v01.57): ConnectNamedPipe waits for the custom action server for ever, also for one that ended before it
+ * opened the pipe. This thread opens the pipe in its place then: the connection is made, and breaks at once. */
+struct server_watch
+{
+    HANDLE process, connected;
+    const WCHAR *pipe;
+};
+
+static DWORD WINAPI server_watch_thread(void *arg)
+{
+    struct server_watch *watch = arg;
+    HANDLE handles[2] = {watch->connected, watch->process}, pipe;
+
+    if (WaitForMultipleObjects(2, handles, FALSE, INFINITE) == WAIT_OBJECT_0 + 1)
+    {
+        ERR("the custom action server ended before it connected\n");
+        pipe = CreateFileW(watch->pipe, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        if (pipe != INVALID_HANDLE_VALUE) CloseHandle(pipe);
+    }
+    return 0;
+}
+
 static DWORD custom_start_server(MSIPACKAGE *package, DWORD arch)
 {
+    struct server_watch watch;
+    HANDLE watcher;
+    BOOL started;
+    DWORD err;
     WCHAR path[MAX_PATH], cmdline[MAX_PATH + 23];
     PROCESS_INFORMATION pi = {0};
     STARTUPINFOW si = {0};
@@ -623,13 +649,24 @@ static DWORD custom_start_server(MSIPACKAGE *package, DWORD arch)
     if (is_wow64 && arch == SCS_64BIT_BINARY)
     {
         Wow64DisableWow64FsRedirection(&cookie);
-        CreateProcessAsUserW(token, path, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+        started = CreateProcessAsUserW(token, path, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+        err = GetLastError();
         Wow64RevertWow64FsRedirection(cookie);
     }
     else
-        CreateProcessAsUserW(token, path, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    {
+        started = CreateProcessAsUserW(token, path, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+        err = GetLastError();
+    }
 
     if (token) CloseHandle(token);
+
+    if (!started)
+    {
+        ERR("failed to start the custom action server: %lu\n", err);
+        CloseHandle(pipe);
+        return err;
+    }
 
     CloseHandle(pi.hThread);
 
@@ -644,13 +681,24 @@ static DWORD custom_start_server(MSIPACKAGE *package, DWORD arch)
         package->custom_server_64_pipe = pipe;
     }
 
-    if (!ConnectNamedPipe(pipe, NULL))
-    {
-        ERR("failed to connect to custom action server: %lu\n", GetLastError());
-        return GetLastError();
-    }
+    watch.process = pi.hProcess;
+    watch.connected = CreateEventW(NULL, TRUE, FALSE, NULL);
+    watch.pipe = buffer;
+    watcher = CreateThread(NULL, 0, server_watch_thread, &watch, 0, NULL);
 
-    return ERROR_SUCCESS;
+    err = ERROR_SUCCESS;
+    if (!ConnectNamedPipe(pipe, NULL) && (err = GetLastError()) == ERROR_PIPE_CONNECTED)
+        err = ERROR_SUCCESS;  /* (it was faster) */
+    if (err) ERR("failed to connect to custom action server: %lu\n", err);
+
+    SetEvent(watch.connected);
+    if (watcher)
+    {
+        WaitForSingleObject(watcher, INFINITE);
+        CloseHandle(watcher);
+    }
+    CloseHandle(watch.connected);
+    return err;
 }
 
 void custom_stop_server(HANDLE process, HANDLE pipe)
