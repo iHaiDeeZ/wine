@@ -162,7 +162,7 @@ static BOOL ps4_surface_flush( struct window_surface *surface, const RECT *rect,
     msg.height = height;
     if (msg.left >= msg.right || msg.top >= msg.bottom) return TRUE;
     TRACE( "hwnd %p rows %d-%d cols %d-%d\n", surface->hwnd, msg.top, msg.bottom, msg.left, msg.right );
-    ps4drv_send_rows( &msg, color_bits, width * 4 );
+    if (!ps4drv_flush_pixels( &msg, color_bits, width * 4 )) ps4drv_send_rows( &msg, color_bits, width * 4 );
     return TRUE;
 }
 

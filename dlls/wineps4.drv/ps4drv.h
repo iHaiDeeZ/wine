@@ -48,6 +48,7 @@ extern void PS4DRV_NotifyIMEStatus( HWND hwnd, UINT status );
 /* vulkan.c */
 struct vulkan_driver_funcs;
 extern UINT PS4DRV_VulkanInit( UINT version, void *vulkan_handle, const struct vulkan_driver_funcs **driver_funcs );
+extern BOOL ps4drv_flush_pixels( const struct ps4_display_header *msg, const void *bits, UINT stride );
 extern void ps4drv_present_pixels( HWND hwnd, const void *pixels, unsigned width, unsigned height, unsigned row_bytes,
                                    int bgra );
 

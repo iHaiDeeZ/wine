@@ -402,6 +402,9 @@ static struct
     struct ps4_frame_shm *head;
     size_t map_size;
     unsigned int number, count, next;
+    BOOL no_gdi;                 /* (v01.57) no memory for a window's whole surface: GDI's pixels by the socket */
+    BOOL told;                   /* (v01.57) the desktop was sent this memory's number */
+    BOOL read;                   /* (v01.57) it has read one of GDI's pictures from it */
     int dropped;                 /* (v01.56) frames dropped since the last one that went */
     char name[64];
 } shm_frames;
@@ -416,7 +419,10 @@ static BOOL shm_frames_make( size_t frame_size )
     if (shm_frames.head)
     {
         munmap( shm_frames.head, shm_frames.map_size );
-        ps4_named_shm_unlink( shm_frames.name );  /* (the desktop's mapping of it stays until it lets go) */
+        /* (the desktop's mapping of it stays until it lets go. v01.57: the desktop drops the name itself when it maps
+         * the memory, which it may not have done yet: GDI's pixels in it must not get lost) */
+        if (!shm_frames.told) ps4_named_shm_unlink( shm_frames.name );
+        shm_frames.told = shm_frames.read = FALSE;
         shm_frames.head = NULL;
     }
     snprintf( shm_frames.name, sizeof(shm_frames.name), PS4_FRAME_SHM_NAME, (int)getpid(), ++shm_frames.number );
@@ -476,29 +482,53 @@ static BOOL shm_frames_on(void)
     return shm_frames.state > 0;
 }
 
-/* TRUE: the frame went (or was dropped) through shared memory */
-static BOOL shm_frame( const struct ps4_display_header *msg, const void *pixels, unsigned row_bytes, unsigned width,
-                       unsigned height )
+/* (v01.57) a slot the desktop has read (slot; -1: either, the one to write next first), waited for ms at most; -1: none.
+ * Its display client is at them whatever the desktop draws meanwhile. */
+static int wait_read( const struct ps4_frame_shm *h, int slot, int ms )
 {
-    const size_t cols = msg->right - msg->left, rows = msg->bottom - msg->top, size = cols * rows * 4;
-    struct ps4_display_header note = *msg;
-    struct ps4_frame_shm *h;
+    struct timespec start = { 0 }, now;
     unsigned int i, k;
 
-    if (!shm_frames_on()) return FALSE;
+    for (;;)
+    {
+        for (k = 0; k < 2; k++)
+        {
+            i = (shm_frames.next + k) & 1;
+            if ((slot < 0 || i == slot) && h->done[i] == h->sent[i]) return i;
+        }
+        if (ms <= 0) return -1;
+        clock_gettime( CLOCK_MONOTONIC, &now );
+        if (!start.tv_sec) start = now;
+        if ((now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000 >= ms) return -1;
+        usleep( 200 );
+    }
+}
+
+/* TRUE: the frame went (or was dropped) through shared memory. keep (GDI's pixels): never dropped; FALSE when the
+ * desktop leaves both slots unread */
+static BOOL shm_frame( const struct ps4_display_header *msg, const void *pixels, unsigned row_bytes, unsigned width,
+                       unsigned height, BOOL keep )
+{
+    const size_t cols = msg->right - msg->left, rows = msg->bottom - msg->top;
+    size_t size = cols * rows * 4;
+    struct ps4_display_header note = *msg;
+    struct ps4_frame_shm *h;
+    int i;
+
+    if (!shm_frames_on() || (keep && shm_frames.no_gdi)) return FALSE;
+    /* (a slot for all of the window at once, in whole MiB: its changes come in all sizes, and it may grow) */
+    if (keep) size = ((size_t)msg->width * msg->height * 4 + 0xfffff) & ~(size_t)0xfffff;
 
     if ((!shm_frames.head || shm_frames.head->slot_size < size) && !shm_frames_make( size ))
     {
-        shm_frames.state = -1;
+        if (keep) shm_frames.no_gdi = TRUE;  /* (a window's surface may be much larger than a frame) */
+        else shm_frames.state = -1;
         return FALSE;
     }
     h = shm_frames.head;
-    for (k = 0; k < 2; k++)
-    {
-        i = (shm_frames.next + k) & 1;
-        if (h->done[i] == h->sent[i]) break;
-    }
-    if (k == 2)  /* both still unread: the desktop had no time for this one */
+    i = wait_read( h, -1, keep ? 20 : 0 );
+    if (i < 0 && keep) return FALSE;
+    if (i < 0)  /* both still unread: the desktop had no time for this one */
     {
         shm_frames.dropped++;
         return TRUE;
@@ -516,6 +546,7 @@ static BOOL shm_frame( const struct ps4_display_header *msg, const void *pixels,
                           cols, rows, msg->flags & PS4_PIXELS_RGBA );
     __sync_synchronize();
 #ifndef WINEPS4_LITE
+    if (!keep)
     {
         unsigned int frame_us, permille;
         ps4kit_gpu_load( &frame_us, &permille );
@@ -529,11 +560,23 @@ static BOOL shm_frame( const struct ps4_display_header *msg, const void *pixels,
     note.client_left = (int)i;
     note.client_top = (int)shm_frames.number;
     note.client_right = (int)shm_frames.count;
-    note.caption_left += shm_frames.dropped;  /* (the desktop's frame counter: the program's frames, all of them) */
-    shm_frames.dropped = 0;
-    if (!ps4drv_send( &note, NULL, 0 ))
+    if (!keep)
+    {
+        note.caption_left += shm_frames.dropped;  /* (the desktop's frame counter: the program's frames, all of them) */
+        shm_frames.dropped = 0;
+    }
+    if (ps4drv_send( &note, NULL, 0 )) shm_frames.told = TRUE;
+    else
     {
         h->done[i] = h->sent[i];  /* (no desktop: nobody will read it) */
+    }
+    /* (v01.57) GDI's first picture in each memory: a desktop that couldn't open it leaves it unread, and a window's
+     * picture isn't sent again as a game's next frame is. It goes by the socket too then, and the later ones do. */
+    if (keep && !shm_frames.read && !(shm_frames.read = wait_read( h, i, 500 ) >= 0))
+    {
+        shm_frames.no_gdi = TRUE;
+        fprintf( stderr, "wineps4.drv: the desktop doesn't read GDI's pictures from %s: through the socket\n", shm_frames.name );
+        return FALSE;
     }
     return TRUE;
 }
@@ -662,7 +705,7 @@ void ps4drv_present_pixels( HWND hwnd, const void *pixels, unsigned width, unsig
     /* Multiple swapchains share the mapping and socket queue. Keep the mapping alive
      * through notification (including send failure) and reserve one producer at a time. */
     pthread_mutex_lock( &present_lock );
-    if (!shm_frame( &msg, pixels, row_bytes, width, height ) && !queue_frame( &msg, pixels, row_bytes, width, height ))
+    if (!shm_frame( &msg, pixels, row_bytes, width, height, FALSE ) && !queue_frame( &msg, pixels, row_bytes, width, height ))
     {
         if (msg.flags & FRAME_SCALED)
         {
@@ -679,6 +722,28 @@ void ps4drv_present_pixels( HWND hwnd, const void *pixels, unsigned width, unsig
         else ps4drv_send_frame( &msg, pixels, row_bytes );
     }
     pthread_mutex_unlock( &present_lock );
+}
+
+/* (v01.57) GDI's changed pixels of a window through the same memory: a program that draws each frame with GDI (or with
+ * DirectDraw, SDL or a GDI video renderer, which end in it) wrote it into the desktop's socket a row at a time, 1080
+ * writes for a whole screen, and waited until the desktop had read them all. bits: the window's surface, stride bytes
+ * a row. FALSE: not taken (send it through the socket): small, or a presented frame is under way, or the desktop
+ * doesn't read. WINEPS4_GDI_SHM=0 (Settings > Diagnostics): the socket. */
+BOOL ps4drv_flush_pixels( const struct ps4_display_header *msg, const void *bits, UINT stride )
+{
+    static int on = -1;
+    BOOL ret;
+
+    if ((size_t)(msg->right - msg->left) * (msg->bottom - msg->top) < 128 * 128) return FALSE;
+    if (on < 0)
+    {
+        const char *setting = getenv( "WINEPS4_GDI_SHM" );
+        on = !setting || strcmp( setting, "0" );
+    }
+    if (!on || pthread_mutex_trylock( &present_lock )) return FALSE;
+    ret = shm_frame( msg, (const char *)bits + (size_t)msg->top * stride + msg->left * 4, stride, 0, 0, TRUE );
+    pthread_mutex_unlock( &present_lock );
+    return ret;
 }
 
 #ifndef WINEPS4_LITE
@@ -731,7 +796,7 @@ static void show_frame( struct ps4kit_window_frame *frame )
 
     if (!msg->type) return;
     pthread_mutex_lock( &present_lock );
-    if (!shm_frame( msg, frame->pixels, frame->row_bytes, frame->width, frame->height ))
+    if (!shm_frame( msg, frame->pixels, frame->row_bytes, frame->width, frame->height, FALSE ))
         queue_frame( msg, frame->pixels, frame->row_bytes, frame->width, frame->height );
     if (frame->vsync) wait_shown();  /* (at once for a frame that didn't go through shared memory) */
     pthread_mutex_unlock( &present_lock );
