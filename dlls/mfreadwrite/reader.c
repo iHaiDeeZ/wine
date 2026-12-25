@@ -1125,15 +1125,32 @@ static HRESULT source_reader_media_stream_state_handler(struct source_reader *re
                     if ((ptr = list_head(&stream->transforms)))
                     {
                         struct transform_entry *entry = LIST_ENTRY(ptr, struct transform_entry, entry);
-                        if (FAILED(hr = source_reader_drain_transform_samples(reader, stream, entry)))
+                        unsigned int requests;
+
+                        do
                         {
-                            WARN("Failed to drain pending samples, hr %#lx.\n", hr);
-                            if (stream->requests)
-                                source_reader_queue_response(reader, stream, hr, 0, 0, NULL);
+                            requests = stream->requests;
+                            if (FAILED(hr = source_reader_drain_transform_samples(reader, stream, entry)))
+                            {
+                                WARN("Failed to drain pending samples, hr %#lx.\n", hr);
+                                if (stream->requests)
+                                    source_reader_queue_response(reader, stream, hr, 0, 0, NULL);
+                            }
+                            /* (v01.57) Not in Wine: with a callback nobody else answers the requests that are left when
+                             * nothing (more) was drained, and the program waited for its last ReadSample() for ever. */
+                            else if (reader->async_callback && stream->requests && stream->requests == requests)
+                                source_reader_queue_response(reader, stream, S_OK, MF_SOURCE_READERF_ENDOFSTREAM, 0, NULL);
                         }
+                        while (reader->async_callback && stream->requests && stream->requests != requests);
+
                         /* Wake the synchronous reader loop to break on EOS in case nothing was drained. */
                         if (!reader->async_callback)
+                        {
+                            /* (v01.57) Not in Wine: nor do its own requests stay, with one left SetCurrentPosition()
+                             * failed and a video read to its end could not start again. */
+                            stream->requests = 0;
                             WakeAllConditionVariable(&reader->sample_event);
+                        }
                     }
                     else while (stream->requests)
                         source_reader_queue_response(reader, stream, S_OK, MF_SOURCE_READERF_ENDOFSTREAM, 0, NULL);
