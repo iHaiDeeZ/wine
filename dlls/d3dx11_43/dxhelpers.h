@@ -18,4 +18,8 @@
 
 #include "d3dx_helpers.h"
 
+HRESULT load_file(const WCHAR *path, void **data, DWORD *size);
+HRESULT load_resource_a(HMODULE module, const char *resource, void **data, DWORD *size);
+HRESULT load_resource_w(HMODULE module, const WCHAR *resource, void **data, DWORD *size);
+
 HRESULT get_image_info(const void *data, SIZE_T size, D3DX11_IMAGE_INFO *img_info);

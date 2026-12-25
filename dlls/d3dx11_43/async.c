@@ -18,6 +18,7 @@
 
 #include "d3dx11.h"
 #include "d3dcompiler.h"
+#include "dxhelpers.h"
 
 #include "wine/debug.h"
 
@@ -83,38 +84,84 @@ static const ID3DX11DataLoaderVtbl memorydataloadervtbl =
     memorydataloader_Destroy
 };
 
-static HRESULT WINAPI filedataloader_Load(ID3DX11DataLoader *iface)
+HRESULT load_file(const WCHAR *path, void **data, DWORD *size)
 {
-    struct asyncdataloader *loader = impl_from_ID3DX11DataLoader(iface);
-    DWORD size, read_len;
+    DWORD read_len;
     HANDLE file;
-    void *data;
     BOOL ret;
 
-    TRACE("iface %p.\n", iface);
-
-    /* Always buffer file contents, even if Load() was already called. */
-    file = CreateFileW(loader->u.file.path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE)
         return D3D11_ERROR_FILE_NOT_FOUND;
 
-    size = GetFileSize(file, NULL);
-    data = malloc(size);
-    if (!data)
+    *size = GetFileSize(file, NULL);
+    if (!(*data = malloc(*size)))
     {
         CloseHandle(file);
         return E_OUTOFMEMORY;
     }
 
-    ret = ReadFile(file, data, size, &read_len, NULL);
+    ret = ReadFile(file, *data, *size, &read_len, NULL);
     CloseHandle(file);
-    if (!ret)
+    if (!ret || read_len != *size)
     {
-        ERR("Failed to read file contents.\n");
-        free(data);
+        WARN("Failed to read file contents.\n");
+        free(*data);
         return E_FAIL;
     }
+
+    return S_OK;
+}
+
+static HRESULT load_resource(HMODULE module, HRSRC rsrc, void **data, DWORD *size)
+{
+    HGLOBAL hglobal;
+
+    if (!rsrc)
+    {
+        WARN("Failed to find resource.\n");
+        return D3DX11_ERR_INVALID_DATA;
+    }
+    if (!(*size = SizeofResource(module, rsrc)))
+        return D3DX11_ERR_INVALID_DATA;
+    if (!(hglobal = LoadResource(module, rsrc)))
+        return D3DX11_ERR_INVALID_DATA;
+    if (!(*data = LockResource(hglobal)))
+        return D3DX11_ERR_INVALID_DATA;
+    return S_OK;
+}
+
+HRESULT load_resource_a(HMODULE module, const char *resource, void **data, DWORD *size)
+{
+    HRSRC rsrc;
+
+    if (!(rsrc = FindResourceA(module, resource, (const char *)RT_RCDATA)))
+        rsrc = FindResourceA(module, resource, (const char *)RT_BITMAP);
+    return load_resource(module, rsrc, data, size);
+}
+
+HRESULT load_resource_w(HMODULE module, const WCHAR *resource, void **data, DWORD *size)
+{
+    HRSRC rsrc;
+
+    if (!(rsrc = FindResourceW(module, resource, (const WCHAR *)RT_RCDATA)))
+        rsrc = FindResourceW(module, resource, (const WCHAR *)RT_BITMAP);
+    return load_resource(module, rsrc, data, size);
+}
+
+static HRESULT WINAPI filedataloader_Load(ID3DX11DataLoader *iface)
+{
+    struct asyncdataloader *loader = impl_from_ID3DX11DataLoader(iface);
+    void *data;
+    DWORD size;
+    HRESULT hr;
+
+    TRACE("iface %p.\n", iface);
+
+    /* Always buffer file contents, even if Load() was already called. */
+    if (FAILED((hr = load_file(loader->u.file.path, &data, &size))))
+        return hr;
 
     free(loader->data);
     loader->data = data;
