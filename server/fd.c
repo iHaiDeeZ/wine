@@ -1380,16 +1380,17 @@ static int set_unix_lock( struct fd *fd, file_pos_t start, file_pos_t end, int t
     {
         if (start == end) return 1;  /* can't set zero-byte lock */
         if (start > max_unix_offset) return 1;  /* ignore it */
+#ifdef __PS4_WINE__
+        /* (v01.57: before the first try; after it until then, and a shared lock on a file put away was refused) */
+        if (fd->parked && !unpark_fd( fd )) return 0;
+        park_touch( fd );
+#endif
         fl.l_type   = type;
         fl.l_whence = SEEK_SET;
         fl.l_start  = start;
         if (!end || end > max_unix_offset) fl.l_len = 0;
         else fl.l_len = end - start;
         if (fcntl( fd->unix_fd, F_SETLK, &fl ) != -1) return 1;
-#ifdef __PS4_WINE__
-    if (fd->parked && !unpark_fd( fd )) return 0;
-    park_touch( fd );
-#endif
 
         switch(errno)
         {
