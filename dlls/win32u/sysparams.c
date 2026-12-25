@@ -2221,14 +2221,14 @@ static const struct gdi_device_manager device_manager =
 
 static void release_display_manager_ctx( struct device_manager_ctx *ctx )
 {
+    if (!list_empty( &sources )) last_query_display_time = 0;
+    if (ctx->gpu_count) cleanup_devices();
+
     if (ctx->mutex)
     {
         release_display_device_init_mutex( ctx->mutex );
         ctx->mutex = 0;
     }
-
-    if (!list_empty( &sources )) last_query_display_time = 0;
-    if (ctx->gpu_count) cleanup_devices();
 
     while (!list_empty( &ctx->vulkan_gpus ))
     {
