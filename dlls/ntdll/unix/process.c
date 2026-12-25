@@ -795,6 +795,8 @@ static BOOL ps4_has_switch( const WCHAR *line, DWORD len, const char *name )
     return FALSE;
 }
 
+extern WCHAR *ps4_engine_command_line( const char *path, const WCHAR *line, unsigned int len );  /* port/ps4_engine.c */
+
 /* A Chromium browser (Chrome, Edge, Steam's web view, CEF and Electron programs) starts processes
  * for its pages, its GPU, its network, ...: more than the 7 the PS4 runs for an app, Windows' own 4
  * among them. Its first process gets the switches that keep all of it in one (Settings > Apps, on
@@ -974,6 +976,10 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         UNICODE_STRING command_line = params->CommandLine;
         WCHAR *one_process = ps4_one_process_cmdline( unix_name, &params->CommandLine );
 
+        /* (v01.57) a game Steam or a launcher starts: the launch options its engine needs here (port/ps4_engine.c, as
+         * the desktop adds them for one it starts itself) */
+        if (!one_process && params->CommandLine.Length < 0x8000)
+            one_process = ps4_engine_command_line( unix_name, params->CommandLine.Buffer, params->CommandLine.Length / sizeof(WCHAR) );
         /* (the caller's parameters keep their own: the new process's are made from these) */
         if (one_process)
         {
