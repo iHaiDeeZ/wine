@@ -137,6 +137,149 @@ static void present_frame( unsigned long long host, const void *pixels, unsigned
     if (hwnd) ps4drv_present_pixels( hwnd, pixels, width, height, row_bytes, bgra );
 }
 
+/* (v01.57) Frames made larger here: a game in a lower display mode (window.c), and one whose frame is smaller than its
+ * full-screen window, which the desktop did before (PS4_PIXELS_FIT, every point to its nearest). In the program's
+ * present or its frame thread, not in the desktop: the desktop gets a whole-screen frame and shows it straight from the
+ * shared memory, as any other full-screen game's. The message of such a frame has this flag (it stays in here) and the
+ * picture's place in client_*, within the message's rect; what is around it is black. */
+#define FRAME_SCALED 0x10000000
+
+/* where a point is taken from, and how much of the one after that (of 64) */
+struct scale_step { int at; unsigned char weight; };
+
+static struct
+{
+    int src, dst;
+    int *at;                     /* for each of a row's dst points, and room for four more */
+    __m128i *weights;            /* for two of them each */
+    __m128i *rows[2];            /* the two source rows used last, already dst wide */
+    int row[2];
+} scaler;  /* (with present_lock held) */
+
+static struct scale_step scale_step( int i, int dst, int src )
+{
+    /* the middle of the point, in 1/64 of a source point */
+    const long long at = ((2ll * i + 1) * src * 64 / dst - 64) / 2;
+    struct scale_step step;
+
+    if (at <= 0 || src < 2) step.at = 0, step.weight = 0;
+    else if (at >= (src - 1) * 64ll) step.at = src - 2, step.weight = 64;
+    else step.at = (int)(at >> 6), step.weight = (unsigned char)(at & 63);
+    return step;
+}
+
+/* two points of a row from the four they are between, 16 bits a colour */
+static inline __m128i scale_two( const uint32_t *src, const int *at, __m128i weights )
+{
+    const __m128i pairs = _mm_setr_epi8( 0, 4, 1, 5, 2, 6, 3, 7, 8, 12, 9, 13, 10, 14, 11, 15 );
+    const __m128i v = _mm_unpacklo_epi64( _mm_loadl_epi64( (const __m128i *)(src + at[0]) ),
+                                          _mm_loadl_epi64( (const __m128i *)(src + at[1]) ));
+    return _mm_srli_epi16( _mm_add_epi16( _mm_maddubs_epi16( _mm_shuffle_epi8( v, pairs ), weights ), _mm_set1_epi16( 32 ) ), 6 );
+}
+
+static void scale_row( __m128i *dst, const uint32_t *src )
+{
+    const int *at = scaler.at, *end = scaler.at + scaler.dst;
+    const __m128i *weights = scaler.weights;
+
+    if (scaler.src < 2)
+    {
+        int x;
+        for (x = 0; x < scaler.dst; x++) ((uint32_t *)dst)[x] = src[0];
+        return;
+    }
+    for (; at < end; at += 4, weights += 2)  /* (the row has room for three more) */
+        _mm_storeu_si128( dst++, _mm_packus_epi16( scale_two( src, at, _mm_loadu_si128( weights ) ),
+                                                   scale_two( src, at + 2, _mm_loadu_si128( weights + 1 ) )));
+}
+
+/* a frame of width x height into the points place of a picture of cols x rows, each a mix of the four around it;
+ * swap: B8G8R8X8 into R8G8B8A8 */
+static BOOL scale_frame( uint32_t *dst, int cols, int rows, const RECT *place, const char *pixels, unsigned row_bytes,
+                         int width, int height, BOOL swap )
+{
+    const __m128i alpha = _mm_set1_epi32( (int)0xff000000u );
+    const __m128i order = swap ? _mm_setr_epi8( 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15 )
+                               : _mm_setr_epi8( 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 );
+    const __m128i half = _mm_set1_epi16( 32 );
+    const int w = place->right - place->left, h = place->bottom - place->top;
+    int x, y;
+
+    if (w <= 0 || h <= 0 || width <= 0 || height <= 0) return FALSE;
+    if (scaler.dst != w || scaler.src != width)
+    {
+        free( scaler.at );
+        free( scaler.weights );
+        free( scaler.rows[0] );
+        free( scaler.rows[1] );
+        scaler.dst = 0;
+        scaler.at = malloc( (size_t)(w + 4) * sizeof(*scaler.at) );
+        scaler.weights = malloc( (size_t)(w + 4) / 2 * sizeof(*scaler.weights) );
+        scaler.rows[0] = malloc( (size_t)(w + 8) * 4 );
+        scaler.rows[1] = malloc( (size_t)(w + 8) * 4 );
+        if (!scaler.at || !scaler.weights || !scaler.rows[0] || !scaler.rows[1]) return FALSE;
+        for (x = 0; x < ((w + 3) & ~3); x += 2)
+        {
+            const struct scale_step a = scale_step( min( x, w - 1 ), w, width ), b = scale_step( min( x + 1, w - 1 ), w, width );
+            scaler.at[x] = a.at;
+            scaler.at[x + 1] = b.at;
+            _mm_storeu_si128( scaler.weights + x / 2, _mm_unpacklo_epi64( _mm_set1_epi16( (short)((64 - a.weight) | a.weight << 8) ),
+                                                                          _mm_set1_epi16( (short)((64 - b.weight) | b.weight << 8) )));
+        }
+        scaler.src = width;
+        scaler.dst = w;
+    }
+    scaler.row[0] = scaler.row[1] = -1;  /* (another frame's) */
+
+    for (y = 0; y < rows; y++, dst += cols)
+    {
+        struct scale_step step;
+        __m128i weights, *above, *below;
+        int k, i;
+
+        if (y < place->top || y >= place->bottom)
+        {
+            for (x = 0; x < cols; x++) dst[x] = 0xff000000u;
+            continue;
+        }
+        step = scale_step( y - place->top, h, height );
+        for (i = 0; i < 2; i++)  /* its two rows, in the place their number says */
+        {
+            const int row = min( step.at + i, height - 1 );
+            if (scaler.row[row & 1] == row) continue;
+            scale_row( scaler.rows[row & 1], (const uint32_t *)(pixels + (size_t)row * row_bytes) );
+            scaler.row[row & 1] = row;
+        }
+        k = step.at & 1;
+        above = scaler.rows[k];
+        below = scaler.rows[height > 1 ? k ^ 1 : k];
+        weights = _mm_set1_epi16( (short)((64 - step.weight) | step.weight << 8) );
+        for (x = 0; x < place->left; x++) dst[x] = 0xff000000u;
+        for (i = 0; i < w; i += 4)
+        {
+            const __m128i a = _mm_loadu_si128( above++ ), b = _mm_loadu_si128( below++ );
+            const __m128i lo = _mm_srli_epi16( _mm_add_epi16( _mm_maddubs_epi16( _mm_unpacklo_epi8( a, b ), weights ), half ), 6 );
+            const __m128i hi = _mm_srli_epi16( _mm_add_epi16( _mm_maddubs_epi16( _mm_unpackhi_epi8( a, b ), weights ), half ), 6 );
+            const __m128i v = _mm_or_si128( _mm_shuffle_epi8( _mm_packus_epi16( lo, hi ), order ), alpha );
+            if (i + 4 <= w) _mm_storeu_si128( (__m128i *)(dst + place->left + i), v );
+            else
+            {
+                uint32_t rest[4];
+                _mm_storeu_si128( (__m128i *)rest, v );
+                memcpy( dst + place->left + i, rest, (w - i) * 4 );
+            }
+        }
+        for (x = place->right; x < cols; x++) dst[x] = 0xff000000u;
+    }
+    return TRUE;
+}
+
+static RECT scaled_place( const struct ps4_display_header *msg )
+{
+    const RECT place = { msg->client_left, msg->client_top, msg->client_right, msg->client_bottom };
+    return place;
+}
+
 /* (v00.85) Frames go to the desktop from a thread of their own. A 1920x1080 frame is 8 MiB: written into the
  * desktop's socket inside the program's present, the program waited each frame until the desktop had read it and
  * turned it into its window's pixels (GTA San Andreas drew some 15 frames a second at 20% of the cores, and its
@@ -177,7 +320,8 @@ static void *frame_sender_thread( void *arg )
 }
 
 /* the frame queued for the sender; FALSE: send it here */
-static BOOL queue_frame( const struct ps4_display_header *msg, const void *pixels, unsigned row_bytes )
+static BOOL queue_frame( const struct ps4_display_header *msg, const void *pixels, unsigned row_bytes, unsigned width,
+                         unsigned height )
 {
     const size_t row_size = (size_t)(msg->right - msg->left) * 4, rows = msg->bottom - msg->top, size = row_size * rows;
     struct queued_frame *frame;
@@ -219,11 +363,22 @@ static BOOL queue_frame( const struct ps4_display_header *msg, const void *pixel
         frame->bits = bits;
         frame->capacity = size;
     }
-    for (y = 0, dst = frame->bits; y < rows; y++, src += row_bytes, dst += row_size) memcpy( dst, src, row_size );
+    if (msg->flags & FRAME_SCALED)
+    {
+        const RECT place = scaled_place( msg );
+        if (!scale_frame( (uint32_t *)frame->bits, (int)(row_size / 4), (int)rows, &place, pixels, row_bytes, width, height, FALSE ))
+            return FALSE;
+    }
+    else for (y = 0, dst = frame->bits; y < rows; y++, src += row_bytes, dst += row_size) memcpy( dst, src, row_size );
     frame->size = size;
 
     pthread_mutex_lock( &frames_lock );
     frame->msg = *msg;
+    if (msg->flags & FRAME_SCALED)
+    {
+        frame->msg.flags &= ~FRAME_SCALED;
+        frame->msg.client_left = frame->msg.client_top = frame->msg.client_right = frame->msg.client_bottom = 0;
+    }
     if (frame_pending >= 0) lost += frames[frame_pending].msg.caption_left;
     frame->msg.caption_left += lost;
     frame_pending = i;
@@ -322,7 +477,8 @@ static BOOL shm_frames_on(void)
 }
 
 /* TRUE: the frame went (or was dropped) through shared memory */
-static BOOL shm_frame( const struct ps4_display_header *msg, const void *pixels, unsigned row_bytes )
+static BOOL shm_frame( const struct ps4_display_header *msg, const void *pixels, unsigned row_bytes, unsigned width,
+                       unsigned height )
 {
     const size_t cols = msg->right - msg->left, rows = msg->bottom - msg->top, size = cols * rows * 4;
     struct ps4_display_header note = *msg;
@@ -347,8 +503,17 @@ static BOOL shm_frame( const struct ps4_display_header *msg, const void *pixels,
         shm_frames.dropped++;
         return TRUE;
     }
-    shm_frames_copy( (uint32_t *)((char *)h + PS4_FRAME_SHM_HEAD + (size_t)i * h->slot_size), pixels, row_bytes,
-                     cols, rows, msg->flags & PS4_PIXELS_RGBA );
+    if (msg->flags & FRAME_SCALED)
+    {
+        const RECT place = scaled_place( msg );
+        if (!scale_frame( (uint32_t *)((char *)h + PS4_FRAME_SHM_HEAD + (size_t)i * h->slot_size), (int)cols, (int)rows,
+                          &place, pixels, row_bytes, width, height, !(msg->flags & PS4_PIXELS_RGBA) ))
+            return TRUE;
+        note.flags &= ~FRAME_SCALED;
+        note.client_bottom = 0;
+    }
+    else shm_frames_copy( (uint32_t *)((char *)h + PS4_FRAME_SHM_HEAD + (size_t)i * h->slot_size), pixels, row_bytes,
+                          cols, rows, msg->flags & PS4_PIXELS_RGBA );
     __sync_synchronize();
 #ifndef WINEPS4_LITE
     {
@@ -373,6 +538,77 @@ static BOOL shm_frame( const struct ps4_display_header *msg, const void *pixels,
     return TRUE;
 }
 
+/* (v01.57) A frame that isn't drawn point for point: the message's rect and the picture's place in it. In a lower display
+ * mode (window.c) the frame has the mode's points and its window the screen's; a frame smaller than the full-screen
+ * window it is for keeps its shape. FALSE: as it is. */
+static BOOL scaled_message( struct ps4_display_header *msg, HWND hwnd, HWND top, UINT dpi, int width, int height )
+{
+    RECT visible, screen, window, client, place;
+    int w, h;
+
+    if (!ps4drv_scales() || !ps4drv_window_place( top, &visible, &screen )) return FALSE;
+    if (NtUserGetWinMonitorDpi( hwnd, MDT_RAW_DPI ) != dpi || !EqualRect( &visible, &screen ))
+    {
+        /* where the client area is in the window, in the screen's points (rounded: the window's own size when it fills it) */
+        if (!NtUserGetWindowRect( top, &window, dpi ) || !NtUserGetClientRect( hwnd, &client, dpi )) return FALSE;
+        NtUserMapWindowPoints( hwnd, 0, (POINT *)&client, 2, dpi );
+        w = window.right - window.left;
+        h = window.bottom - window.top;
+        if (w <= 0 || h <= 0 || IsRectEmpty( &client )) return FALSE;
+        SetRect( &place,
+                 (client.left - window.left) * (screen.right - screen.left) / w,
+                 (client.top - window.top) * (screen.bottom - screen.top) / h,
+                 (client.right - window.left) * (screen.right - screen.left) / w,
+                 (client.bottom - window.top) * (screen.bottom - screen.top) / h );
+        OffsetRect( &place, screen.left - visible.left, screen.top - visible.top );
+    }
+    else
+    {
+        /* the screen's own mode: only a frame for all of a window that covers the screen */
+        if (hwnd != top || visible.left || visible.top || visible.right != PS4_DISPLAY_WIDTH ||
+            visible.bottom != PS4_DISPLAY_HEIGHT || width > PS4_DISPLAY_WIDTH || height > PS4_DISPLAY_HEIGHT ||
+            (width == PS4_DISPLAY_WIDTH && height == PS4_DISPLAY_HEIGHT)) return FALSE;
+        if (!NtUserGetClientRect( hwnd, &client, dpi ) || client.right != visible.right || client.bottom != visible.bottom)
+            return FALSE;
+        w = min( PS4_DISPLAY_WIDTH, PS4_DISPLAY_HEIGHT * width / height );
+        h = max( 1, min( PS4_DISPLAY_HEIGHT, PS4_DISPLAY_WIDTH * height / width ) );
+        SetRect( &place, 0, 0, w, h );
+        OffsetRect( &place, (PS4_DISPLAY_WIDTH - w) / 2, (PS4_DISPLAY_HEIGHT - h) / 2 );
+    }
+
+    OffsetRect( &visible, -visible.left, -visible.top );
+    msg->width  = visible.right;
+    msg->height = visible.bottom;
+    /* a window over all of the screen whose picture leaves out no more than the black at the sides: the whole screen,
+     * which the desktop shows without drawing it; else the picture alone */
+    if (visible.right == PS4_DISPLAY_WIDTH && visible.bottom == PS4_DISPLAY_HEIGHT &&
+        (place.right - place.left >= PS4_DISPLAY_WIDTH - 2 || place.bottom - place.top >= PS4_DISPLAY_HEIGHT - 2) &&
+        place.left >= 0 && place.top >= 0 && place.right <= visible.right && place.bottom <= visible.bottom)
+    {
+        msg->right  = visible.right;
+        msg->bottom = visible.bottom;
+    }
+    else
+    {
+        /* (one that reaches past the window: left as it is, a rare thing) */
+        if (place.left < 0 || place.top < 0 || place.right > visible.right || place.bottom > visible.bottom) return FALSE;
+        msg->left   = place.left;
+        msg->top    = place.top;
+        msg->right  = place.right;
+        msg->bottom = place.bottom;
+        OffsetRect( &place, -place.left, -place.top );
+        if (msg->right <= msg->left || msg->bottom <= msg->top) return FALSE;
+    }
+    if (place.right - place.left == width && place.bottom - place.top == height && !place.left && !place.top &&
+        msg->right - msg->left == width && msg->bottom - msg->top == height) return TRUE;  /* (its size after all) */
+    msg->client_left   = place.left;
+    msg->client_top    = place.top;
+    msg->client_right  = place.right;
+    msg->client_bottom = place.bottom;
+    msg->flags |= FRAME_SCALED;
+    return TRUE;
+}
+
 /* The message for a frame of a window's client area: where it is in the top-level window it is in; FALSE: nothing of
  * it shows */
 static BOOL frame_message( struct ps4_display_header *header, HWND hwnd, unsigned width, unsigned height, int bgra )
@@ -386,17 +622,23 @@ static BOOL frame_message( struct ps4_display_header *header, HWND hwnd, unsigne
 
     /* where its client area is in the top-level window's surface (its whole window: wineps4.drv's surfaces are) */
     dpi = NtUserGetDpiForWindow( hwnd );
+    msg.hwnd = (UINT_PTR)top;
+    msg.flags = PS4_PIXELS_FRAME | (bgra ? 0 : PS4_PIXELS_RGBA);
+    msg.caption_left = 1;  /* (v01.56: one frame) */
+    if (width && height && scaled_message( &msg, hwnd, top, dpi, width, height ))
+    {
+        *header = msg;
+        return TRUE;
+    }
+    msg.left = msg.top = msg.right = msg.bottom = 0;
     if (!NtUserGetWindowRect( top, &window, dpi ) || !NtUserGetClientRect( hwnd, &client, dpi )) return FALSE;
     NtUserMapWindowPoints( hwnd, 0, (POINT *)&client, 2, dpi );
-    msg.hwnd   = (UINT_PTR)top;
     msg.width  = window.right - window.left;
     msg.height = window.bottom - window.top;
     msg.left   = max( client.left - window.left, 0 );
     msg.top    = max( client.top - window.top, 0 );
     msg.right  = min( msg.left + (int)width, msg.width );
     msg.bottom = min( msg.top + (int)height, msg.height );
-    msg.flags = PS4_PIXELS_FRAME | (bgra ? 0 : PS4_PIXELS_RGBA);
-    msg.caption_left = 1;  /* (v01.56: one frame) */
     if (msg.right <= msg.left || msg.bottom <= msg.top) return FALSE;
     /* Only a complete top-level presentation. Child surfaces and GDI dirty rectangles
      * must keep their original position and size. */
@@ -420,8 +662,22 @@ void ps4drv_present_pixels( HWND hwnd, const void *pixels, unsigned width, unsig
     /* Multiple swapchains share the mapping and socket queue. Keep the mapping alive
      * through notification (including send failure) and reserve one producer at a time. */
     pthread_mutex_lock( &present_lock );
-    if (!shm_frame( &msg, pixels, row_bytes ) && !queue_frame( &msg, pixels, row_bytes ))
-        ps4drv_send_frame( &msg, pixels, row_bytes );
+    if (!shm_frame( &msg, pixels, row_bytes, width, height ) && !queue_frame( &msg, pixels, row_bytes, width, height ))
+    {
+        if (msg.flags & FRAME_SCALED)
+        {
+            const int cols = msg.right - msg.left, rows = msg.bottom - msg.top;
+            const RECT place = scaled_place( &msg );
+            uint32_t *bits = malloc( (size_t)cols * rows * 4 );
+
+            msg.flags &= ~FRAME_SCALED;
+            msg.client_left = msg.client_top = msg.client_right = msg.client_bottom = 0;
+            if (bits && scale_frame( bits, cols, rows, &place, pixels, row_bytes, width, height, FALSE ))
+                ps4drv_send_frame( &msg, bits, cols * 4 );
+            free( bits );
+        }
+        else ps4drv_send_frame( &msg, pixels, row_bytes );
+    }
     pthread_mutex_unlock( &present_lock );
 }
 
@@ -475,7 +731,8 @@ static void show_frame( struct ps4kit_window_frame *frame )
 
     if (!msg->type) return;
     pthread_mutex_lock( &present_lock );
-    if (!shm_frame( msg, frame->pixels, frame->row_bytes )) queue_frame( msg, frame->pixels, frame->row_bytes );
+    if (!shm_frame( msg, frame->pixels, frame->row_bytes, frame->width, frame->height ))
+        queue_frame( msg, frame->pixels, frame->row_bytes, frame->width, frame->height );
     if (frame->vsync) wait_shown();  /* (at once for a frame that didn't go through shared memory) */
     pthread_mutex_unlock( &present_lock );
 }

@@ -37,6 +37,8 @@ extern BOOL PS4DRV_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *sur
 extern void PS4DRV_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
                                      const struct window_rects *new_rects, struct window_surface *surface );
 extern void PS4DRV_DestroyWindow( HWND hwnd );
+extern BOOL ps4drv_scales(void);
+extern BOOL ps4drv_window_place( HWND hwnd, RECT *visible, RECT *window );
 extern void PS4DRV_SetWindowText( HWND hwnd, LPCWSTR text );
 extern void PS4DRV_ActivateWindow( HWND hwnd, HWND previous );
 extern LRESULT PS4DRV_SysCommand( HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT *pos );
