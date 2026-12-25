@@ -923,7 +923,7 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
     ret = NtWaitForAlertByThreadId( NULL, timeout );
 
     /* We may have already been removed by a call to RtlWakeAddressSingle() or RtlWakeAddressAll(). */
-    if (entry.addr)
+    if (ReadPointerAcquire( (void **)&entry.addr ))
     {
         spin_lock( &queue->lock );
         if (entry.addr)
@@ -960,14 +960,19 @@ void WINAPI RtlWakeAddressAll( const void *addr )
     {
         if (entry->addr == addr)
         {
-            entry->addr = NULL;
+            DWORD tid = entry->tid;
+
+            /* WinePS4: the address last. A thread whose wait just ended returns when it finds none, without the
+             * lock, and the entry is on its stack: a waker that lost its core between the two (on the PS4 for as
+             * long as others of its priority are busy) then unlinked what was no entry any more. */
             list_remove( &entry->entry );
+            WritePointerRelease( (void **)&entry->addr, NULL );
             if (count == ARRAY_SIZE(tids))
             {
                 NtAlertMultipleThreadByThreadId( tids, count, NULL, NULL );
                 count = 0;
             }
-            tids[count++] = (HANDLE)(ULONG_PTR)entry->tid;
+            tids[count++] = (HANDLE)(ULONG_PTR)tid;
         }
     }
 
@@ -1007,8 +1012,8 @@ void WINAPI RtlWakeAddressSingle( const void *addr )
             /* Remove this entry from the queue, so that a simultaneous call to
              * RtlWakeAddressSingle() will not also wake it—two simultaneous
              * calls must wake at least two waiters if they exist. */
-            entry->addr = NULL;
             list_remove( &entry->entry );
+            WritePointerRelease( (void **)&entry->addr, NULL );  /* (last, as above) */
             break;
         }
     }
