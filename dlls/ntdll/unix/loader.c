@@ -651,7 +651,7 @@ BOOLEAN KeAddSystemServiceTable( ULONG_PTR *funcs, ULONG_PTR *counters, ULONG li
     return TRUE;
 }
 
-#ifdef __PS4__
+#ifdef PS4_FRAME_REPORT
 /* WinePS4 (v01.36): Settings > Diagnostics > Syscall profile (WINEPS4_SYSCALL_PROFILE=1). Every thread takes the
  * dispatcher's trace path (thread_data->syscall_trace) and each crossing into the Unix side is counted here by
  * its syscall; every 10 s the busiest are written to wine.log for the process. What the 32-bit fast paths in
@@ -662,12 +662,13 @@ static LONG ps4_sc_counts[2][4096];
 static LONG ps4_sc_calls, ps4_sc_busy;
 static ULONGLONG ps4_sc_since;
 
+/* 1: the syscall profile, 2: the frame rate report's crossings (below), 3: both */
 int ps4_syscall_profile_on(void)
 {
     if (ps4_sc_profile < 0)
     {
         const char *env = getenv( "WINEPS4_SYSCALL_PROFILE" );
-        ps4_sc_profile = env && !strcmp( env, "1" );
+        ps4_sc_profile = (env && !strcmp( env, "1" )) | (ps4_frame_report_on() != 0) << 1;
     }
     return ps4_sc_profile;
 }
@@ -738,6 +739,190 @@ static void ps4_sc_count( UINT id )
         }
     }
 }
+
+/* WinePS4: Settings > Diagnostics > Frame rate report (WINEPS4_FRAME_REPORT=1; port/ps4_framereport.c of WinePS4 prints
+ * it). Each thread counts its own crossings and the CPU clock's ticks in them, waits included: the syscalls by their id,
+ * a Unix library's functions (winevulkan's, for DXVK; syscall_trace & 2 in __wine_unix_call_dispatcher) by their address.
+ * No lock: only the thread writes its counters, only the report reads them; "seen" is the report's. */
+#ifndef __PS4__
+#include <sys/syscall.h>
+#endif
+#define PS4_CROSSING_KINDS 128  /* (a power of two; what doesn't fit isn't counted by kind) */
+#define PS4_CROSSING_SLOTS 256
+struct ps4_crossings
+{
+    LONG      tid;    /* 0: free */
+    int       alive;  /* (the report's) */
+    int       depth;
+    struct { ULONG64 key, start; } open[8];  /* the crossings under way: a window's procedure crosses again */
+    struct { ULONG64 key, ticks, ticks_seen; UINT count, count_seen; } kinds[PS4_CROSSING_KINDS];
+};
+static struct ps4_crossings *ps4_crossing_slots[PS4_CROSSING_SLOTS];
+
+static inline ULONG64 ps4_ticks(void)
+{
+    UINT lo, hi;
+    __asm__ volatile( "rdtsc" : "=a" (lo), "=d" (hi) );
+    return (ULONG64)hi << 32 | lo;
+}
+
+static struct ps4_crossings *ps4_new_crossings( struct ntdll_thread_data *thread_data )
+{
+#ifdef __PS4__
+    const LONG tid = pthread_getthreadid_np();
+#else
+    const LONG tid = syscall( __NR_gettid );
+#endif
+    struct ps4_crossings *c = (void *)~(ULONG_PTR)0;  /* (none free: not counted) */
+    int i;
+
+    /* (the PS4's kernel gives an ended thread's id to the next new one: its counters go on as this one's) */
+    for (i = 0; i < PS4_CROSSING_SLOTS && ps4_crossing_slots[i]; i++)
+    {
+        if (ps4_crossing_slots[i]->tid != tid) continue;
+        c = ps4_crossing_slots[i];
+        c->alive = 2;
+        c->depth = 0;
+        thread_data->crossings = c;
+        return c;
+    }
+    for (i = 0; i < PS4_CROSSING_SLOTS; i++)
+    {
+        if (!ps4_crossing_slots[i])
+        {
+            struct ps4_crossings *fresh = calloc( 1, sizeof(*fresh) );
+
+            if (!fresh) break;
+            fresh->tid = tid;
+            fresh->alive = 2;
+            if (InterlockedCompareExchangePointer( (void **)&ps4_crossing_slots[i], fresh, NULL )) free( fresh );
+            else { c = fresh; break; }
+        }
+        if (!InterlockedCompareExchange( &ps4_crossing_slots[i]->tid, -1, 0 ))
+        {
+            c = ps4_crossing_slots[i];
+            c->depth = 0;
+            memset( c->kinds, 0, sizeof(c->kinds) );
+            c->alive = 2;
+            InterlockedExchange( &c->tid, tid );
+            break;
+        }
+    }
+    thread_data->crossings = c;
+    return c;
+}
+
+static inline struct ps4_crossings *ps4_own_crossings(void)
+{
+    struct ntdll_thread_data *thread_data = ntdll_get_thread_data();
+    struct ps4_crossings *c = thread_data->crossings;
+
+    if (!c) c = ps4_new_crossings( thread_data );
+    return c == (void *)~(ULONG_PTR)0 ? NULL : c;
+}
+
+static void ps4_crossing_add( struct ps4_crossings *c, ULONG64 key, ULONG64 ticks )
+{
+    UINT i, h = (UINT)(key ^ key >> 12) * 0x9e3779b1u >> 25;
+
+    C_ASSERT( PS4_CROSSING_KINDS == 1 << (32 - 25) );
+    key++;  /* (0: a free place; the first syscall's id is 0) */
+    for (i = 0; i < 16; i++, h = (h + 1) % PS4_CROSSING_KINDS)
+    {
+        if (c->kinds[h].key != key)
+        {
+            if (c->kinds[h].key) continue;
+            c->kinds[h].key = key;
+        }
+        c->kinds[h].ticks += ticks;
+        c->kinds[h].count++;
+        return;
+    }
+}
+
+static void ps4_crossing_begin( ULONG64 key )
+{
+    struct ps4_crossings *c = ps4_own_crossings();
+    int depth;
+
+    if (!c) return;
+    /* (some never return here, NtContinue for one: the oldest makes room; the depth is read once, so that the place
+     * is within open[] whatever happens to it) */
+    if ((depth = c->depth) >= ARRAY_SIZE(c->open))
+    {
+        depth = ARRAY_SIZE(c->open) - 1;
+        memmove( c->open, c->open + 1, depth * sizeof(c->open[0]) );
+    }
+    c->open[depth].key = key;
+    c->open[depth].start = ps4_ticks();
+    c->depth = depth + 1;
+}
+
+static void ps4_crossing_end( ULONG64 key )
+{
+    struct ps4_crossings *c = ps4_own_crossings();
+    int i;
+
+    if (!c) return;
+    for (i = c->depth - 1; i >= 0 && c->open[i].key != key; i--) ;
+    if (i < 0) return;
+    c->depth = i;
+    ps4_crossing_add( c, key, ps4_ticks() - c->open[i].start );
+}
+
+/* __wine_unix_call_dispatcher's call while the report is on */
+NTSTATUS ps4_traced_unix_call( void *args, const unixlib_entry_t *funcs, UINT64 code )
+{
+    const ULONG64 start = ps4_ticks();
+    const NTSTATUS status = funcs[code]( args );
+    struct ps4_crossings *c = ps4_own_crossings();
+
+    if (c) ps4_crossing_add( c, (ULONG_PTR)funcs[code], ps4_ticks() - start );
+    return status;
+}
+
+/* the report's side (one thread's): declared in WinePS4's port/include/ps4_framereport.h */
+UINT ps4_report_crossings( int tid, void (*each)( void *arg, unsigned long long key, const char *name, UINT count,
+                                                  unsigned long long ticks ), void *arg )
+{
+    struct ps4_crossings *c;
+    UINT i, k, total = 0;
+
+    for (i = 0; i < PS4_CROSSING_SLOTS && (c = ps4_crossing_slots[i]); i++)
+    {
+        if (c->tid != tid) continue;
+        for (k = 0; k < PS4_CROSSING_KINDS; k++)
+        {
+            const ULONG64 key = c->kinds[k].key - 1, ticks = c->kinds[k].ticks;
+            const UINT all = c->kinds[k].count, count = all - c->kinds[k].count_seen;
+            const char *name = NULL;
+
+            if (!c->kinds[k].key || !count) continue;
+            if (key < 0x10000 && syscall_names[(key >> 12) & 3]) name = syscall_names[(key >> 12) & 3][key & 0xfff];
+            if (each) each( arg, key, name, count, ticks - c->kinds[k].ticks_seen );
+            c->kinds[k].count_seen = all;
+            c->kinds[k].ticks_seen = ticks;
+            total += count;
+        }
+        break;
+    }
+    return total;
+}
+
+void ps4_report_crossings_live( const int *tids, int count )
+{
+    int i, k;
+
+    for (i = 0; i < PS4_CROSSING_SLOTS && ps4_crossing_slots[i]; i++)
+    {
+        struct ps4_crossings *c = ps4_crossing_slots[i];
+
+        if (c->tid <= 0) continue;
+        for (k = 0; k < count && tids[k] != c->tid; k++) ;
+        if (k < count) c->alive = 2;
+        else if (!--c->alive) InterlockedExchange( &c->tid, 0 );  /* (gone for two windows) */
+    }
+}
 #endif
 
 void trace_syscall( UINT id, ULONG_PTR *args, ULONG len )
@@ -745,10 +930,11 @@ void trace_syscall( UINT id, ULONG_PTR *args, ULONG len )
     UINT idx = (id >> 12) & 3, num = id & 0xfff;
     const char **names = syscall_names[idx];
 
-#ifdef __PS4__
+#ifdef PS4_FRAME_REPORT
     if (ps4_syscall_profile_on())
     {
-        ps4_sc_count( id );
+        if (ps4_syscall_profile_on() & 1) ps4_sc_count( id );
+        if (ps4_syscall_profile_on() & 2) ps4_crossing_begin( id );
         if (!TRACE_ON(syscall)) return;
     }
 #endif
@@ -772,7 +958,8 @@ void trace_sysret( UINT id, ULONG_PTR retval )
     UINT idx = (id >> 12) & 3, num = id & 0xfff;
     const char **names = syscall_names[idx];
 
-#ifdef __PS4__
+#ifdef PS4_FRAME_REPORT
+    if (ps4_syscall_profile_on() & 2) ps4_crossing_end( id );
     if (!TRACE_ON(syscall)) return;  /* (the syscall profile's: it counts calls only) */
 #endif
 

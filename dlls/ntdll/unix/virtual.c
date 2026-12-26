@@ -1782,6 +1782,11 @@ static void unregister_view( struct file_view *view )
 }
 
 
+#ifdef PS4_FRAME_REPORT
+static UINT ps4_module_count;  /* (WinePS4's frame rate report, below) */
+static void ps4_module_unmapped( const void *base );
+#endif
+
 /***********************************************************************
  *           delete_view
  *
@@ -1789,6 +1794,9 @@ static void unregister_view( struct file_view *view )
  */
 static void delete_view( struct file_view *view ) /* [in] View */
 {
+#ifdef PS4_FRAME_REPORT
+    if (ps4_module_count) ps4_module_unmapped( view->base );
+#endif
     if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
     set_page_vprot( view->base, view->size, 0 );
     if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( view->base, view->size );
@@ -3148,6 +3156,125 @@ static IMAGE_BASE_RELOCATION *process_relocation_block( char *page, IMAGE_BASE_R
 }
 
 
+#ifdef PS4_FRAME_REPORT
+/* WinePS4: the program's modules for the frame rate report (port/ps4_framereport.c, ps4_framereport.h there), which
+ * names the code its threads run. virtual_mutex must be held by caller of the first two. */
+static struct ps4_module
+{
+    void *base;
+    UINT  size, pdata[2];  /* (pdata: the exception table's rva and size) */
+    BOOL  builtin;
+    char  name[48];
+} *ps4_modules;
+#define PS4_MODULES_MAX 400
+
+static void ps4_module_mapped( struct file_view *view, const UNICODE_STRING *nt_name, const struct pe_image_info *info )
+{
+    const IMAGE_DOS_HEADER *dos = view->base;
+    const IMAGE_NT_HEADERS64 *nt = (const IMAGE_NT_HEADERS64 *)((const char *)dos + dos->e_lfanew);
+    struct ps4_module *m;
+    UINT i, k = 0;
+
+    if (!(ps4_syscall_profile_on() & 2) || !nt_name) return;
+    if (!ps4_modules && !(ps4_modules = calloc( PS4_MODULES_MAX, sizeof(*ps4_modules) ))) return;
+    if (ps4_module_count == PS4_MODULES_MAX) return;
+    m = &ps4_modules[ps4_module_count++];
+    memset( m, 0, sizeof(*m) );
+    m->base = view->base;
+    m->size = view->size;
+    m->builtin = info->wine_builtin;
+    if (nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
+        nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION)
+    {
+        m->pdata[0] = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress;
+        m->pdata[1] = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
+    }
+    for (i = nt_name->Length / sizeof(WCHAR); i && nt_name->Buffer[i - 1] != '\\' && nt_name->Buffer[i - 1] != '/'; i--) ;
+    for (; i < nt_name->Length / sizeof(WCHAR) && k < sizeof(m->name) - 1; i++)
+        m->name[k++] = nt_name->Buffer[i] < 0x80 ? nt_name->Buffer[i] : '_';
+}
+
+static void ps4_module_unmapped( const void *base )
+{
+    UINT i;
+
+    for (i = 0; i < ps4_module_count; i++)
+        if (ps4_modules[i].base == base) ps4_modules[i--] = ps4_modules[--ps4_module_count];
+}
+
+int ps4_report_module( int index, unsigned long long *base, UINT *size, UINT pdata[2], int *builtin, char *name, UINT name_size )
+{
+    sigset_t sigset;
+    int ret = 0;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (index < ps4_module_count)
+    {
+        const struct ps4_module *m = &ps4_modules[index];
+
+        *base = (ULONG_PTR)m->base;
+        *size = m->size;
+        pdata[0] = m->pdata[0];
+        pdata[1] = m->pdata[1];
+        *builtin = m->builtin;
+        snprintf( name, name_size, "%s", m->name );
+        ret = 1;
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return ret;
+}
+
+/* (each entry read as another process' memory would be: the module may be unmapped meanwhile) */
+int ps4_report_function( unsigned long long base, const UINT pdata[2], UINT rva, UINT range[2] )
+{
+    const char *module = (const char *)(ULONG_PTR)base;
+    const IMAGE_AMD64_RUNTIME_FUNCTION_ENTRY *table = (const void *)(module + pdata[0]);
+    UINT lo = 0, hi = pdata[1] / sizeof(*table), count = hi, depth;
+    IMAGE_AMD64_RUNTIME_FUNCTION_ENTRY e;
+
+    while (lo < hi)  /* the last entry that begins at or before it */
+    {
+        const UINT mid = lo + (hi - lo) / 2;
+        if (virtual_uninterrupted_read_memory( table + mid, &e, sizeof(e) ) != sizeof(e)) return -1;
+        if (e.BeginAddress <= rva) lo = mid + 1;
+        else hi = mid;
+    }
+    range[0] = 0;
+    range[1] = ~0u;
+    if (lo < count)
+    {
+        if (virtual_uninterrupted_read_memory( table + lo, &e, sizeof(e) ) != sizeof(e)) return -1;
+        range[1] = e.BeginAddress;
+    }
+    if (!lo) return 0;
+    if (virtual_uninterrupted_read_memory( table + lo - 1, &e, sizeof(e) ) != sizeof(e)) return -1;
+    if (e.EndAddress <= rva)
+    {
+        range[0] = (e.EndAddress + 15) & ~15;
+        if (range[0] > rva) range[0] = e.EndAddress;
+        return 0;
+    }
+    range[0] = e.BeginAddress;
+    range[1] = e.EndAddress;
+    for (depth = 0; depth < 32; depth++)  /* a part of a function names the one it belongs to */
+    {
+        BYTE info[4];
+
+        if (e.UnwindData & 1)
+        {
+            if (virtual_uninterrupted_read_memory( module + (e.UnwindData & ~1), &e, sizeof(e) ) != sizeof(e)) return 1;
+            continue;
+        }
+        if (virtual_uninterrupted_read_memory( module + e.UnwindData, info, sizeof(info) ) != sizeof(info)) return 1;
+        if (!((info[0] >> 3) & UNW_FLAG_CHAININFO)) break;
+        if (virtual_uninterrupted_read_memory( module + e.UnwindData + 4 + ((info[2] + 1) & ~1) * 2, &e, sizeof(e) ) != sizeof(e))
+            return 1;
+    }
+    range[0] = e.BeginAddress;  /* (its name; the bounds of the search are the part's) */
+    return 1;
+}
+#endif
+
 /***********************************************************************
  *           map_image_into_view
  *
@@ -3585,6 +3712,9 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
     if (NT_SUCCESS(status))
     {
         if (is_builtin && !offset) add_builtin_module( view->base, NULL );
+#ifdef PS4_FRAME_REPORT
+        if (!offset) ps4_module_mapped( view, nt_name, image_info );
+#endif
         *addr_ptr = view->base;
         *size_ptr = size;
         VIRTUAL_DEBUG_DUMP_VIEW( view );

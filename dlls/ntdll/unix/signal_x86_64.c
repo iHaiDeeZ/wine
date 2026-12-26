@@ -3656,8 +3656,16 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
 #endif
                    "ldmxcsr 0x33c(%r13)\n\t"       /* amd64_thread_data()->mxcsr */
                    "movq %r8,%rdi\n\t"             /* args */
-                   "callq *(%r10,%rdx,8)\n\t"
-                   "movq %rsp,%rcx\n\t"
+#ifdef PS4_FRAME_REPORT
+                   "testl $2,0x380(%r13)\n\t"      /* thread_data->syscall_trace: WinePS4's frame rate report */
+                   "jz 5f\n\t"
+                   "movq %r10,%rsi\n\t"            /* the functions; %rdx: which */
+                   "call " __ASM_NAME("ps4_traced_unix_call") "\n\t"
+                   "jmp 6f\n"
+                   "5:\n\t"
+#endif
+                   "callq *(%r10,%rdx,8)\n"
+                   "6:\tmovq %rsp,%rcx\n\t"
                    "ldmxcsr 0xd8(%rcx)\n\t"        /* frame->xsave.MxCsr */
                    "movdqa 0x1c0(%rcx),%xmm6\n\t"
                    "movdqa 0x1d0(%rcx),%xmm7\n\t"

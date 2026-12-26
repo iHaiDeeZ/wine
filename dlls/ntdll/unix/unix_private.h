@@ -98,6 +98,10 @@ static inline BOOL is_arm64ec(void)
             main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64);
 }
 
+#if defined(__PS4__) || defined(PS4_FRAME_REPORT_PC)
+# define PS4_FRAME_REPORT  /* (WinePS4's, with what it needs here; PS4_FRAME_REPORT_PC: its test on a PC) */
+#endif
+
 /* thread private data, stored in NtCurrentTeb()->GdiTebBatch */
 struct ntdll_thread_data
 {
@@ -113,6 +117,9 @@ struct ntdll_thread_data
     pthread_t                 pthread_id;    /* pthread thread id */
     void                     *kernel_stack;  /* stack for thread startup and kernel syscalls */
     struct list               entry;         /* entry in TEB list */
+#ifdef PS4_FRAME_REPORT
+    void                     *crossings;     /* WinePS4's frame rate report: this thread's crossings (loader.c) */
+#endif
     PRTL_THREAD_START_ROUTINE start;         /* thread entry point */
     void                     *param;         /* thread entry point parameter */
     void                     *jmp_buf;       /* setjmp buffer for exception handling */
@@ -192,8 +199,15 @@ extern SIZE_T startup_info_size;
 extern BOOL is_prefix_bootstrap;
 extern int main_argc;
 extern char **main_argv;
-#ifdef __PS4__
+#ifdef PS4_FRAME_REPORT
 extern int ps4_syscall_profile_on(void);
+extern int ps4_frame_report_on(void);  /* (WinePS4's port/ps4_framereport.c) */
+/* every thread as it starts: thread_data->syscall_trace for WinePS4's syscall profile and frame rate report */
+static inline void ps4_trace_thread( struct ntdll_thread_data *thread_data )
+{
+    thread_data->crossings = NULL;
+    if (ps4_syscall_profile_on()) thread_data->syscall_trace = ps4_syscall_profile_on() & 2 ? 3 : 1;
+}
 #endif
 extern WCHAR **main_wargv;
 extern const WCHAR system_dir[];
