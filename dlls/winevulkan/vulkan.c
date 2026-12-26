@@ -1035,6 +1035,7 @@ NTSTATUS vk_is_available_device_function32(void *arg)
  * the thunks recorded need none, and nothing here may use Wine's debug channels. */
 #if defined(__PS4_WINE__)
 extern void ps4_thread_name( const char *name );
+extern void ps4_thread_register( void );  /* (port/ps4_wine_port.c: the hang report's thread stacks) */
 #endif
 
 struct stream_thread
@@ -1067,6 +1068,7 @@ static void *stream_thread(void *arg)
     UINT32 pos = s->done, done = pos;
 
 #if defined(__PS4_WINE__)
+    ps4_thread_register();
     ps4_thread_name("vk-commands");
 #elif defined(__linux__)
     pthread_setname_np(pthread_self(), "vk-commands");
@@ -1128,7 +1130,10 @@ static void stream_start(struct vk_stream *s, BOOL wow64, const unixlib_entry_t 
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 0x100000);  /* (the Unix stack a Wine thread has: ntdll's kernel_stack_size) */
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    /* (signals for the process are for Wine's threads) */
+    /* Signals for the process are for Wine's threads. Not blocked: a fault's, the hang report's (SIGXCPU), and the
+     * profiling timer's (SIGPROF: the frame rate report, Code profile). That one goes to the thread that used the time
+     * only if it can; else to any other, and this thread's work would stand in the report as another's. Neither
+     * handler needs a TEB. */
     sigfillset(&all);
     sigdelset(&all, SIGSEGV);
     sigdelset(&all, SIGBUS);
@@ -1136,6 +1141,8 @@ static void stream_start(struct vk_stream *s, BOOL wow64, const unixlib_entry_t 
     sigdelset(&all, SIGFPE);
     sigdelset(&all, SIGTRAP);
     sigdelset(&all, SIGABRT);
+    sigdelset(&all, SIGXCPU);
+    sigdelset(&all, SIGPROF);
     pthread_sigmask(SIG_BLOCK, &all, &old);
     error = pthread_create(&id, &attr, stream_thread, t);
     pthread_sigmask(SIG_SETMASK, &old, NULL);
