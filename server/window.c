@@ -342,6 +342,32 @@ static unsigned int get_window_dpi( struct window *win )
     return NTUSER_DPI_CONTEXT_GET_DPI( win->shared->dpi_context );
 }
 
+#ifdef __PS4_WINE__
+#include "ps4_display.h"
+/* WinePS4 (v01.62): the top-level windows from the top down, for the desktop, which draws them in this order (the
+ * server is a thread of its process). It drew them in an order of its own until then, the last shown or activated on
+ * top: SetWindowPos' order was never in it, and a click on a window went to another one that lay over it here. */
+struct ps4_server_zorder ps4_server_zorder;
+
+static void ps4_zorder_changed( const struct window *win )
+{
+    const struct desktop *desktop = win->desktop;
+    const struct window *ptr;
+    unsigned int count = 0;
+
+    if (!desktop || !win->parent || win->parent != desktop->top_window) return;
+    if (!desktop->winstation || !(desktop->winstation->flags & WSF_VISIBLE)) return;  /* (the services' own) */
+    __atomic_store_n( &ps4_server_zorder.seq, ps4_server_zorder.seq + 1, __ATOMIC_SEQ_CST );  /* (odd: being written) */
+    LIST_FOR_EACH_ENTRY( ptr, &win->parent->children, const struct window, entry )
+    {
+        if (count == PS4_ZORDER_MAX) break;
+        ps4_server_zorder.windows[count++] = ptr->handle;
+    }
+    ps4_server_zorder.count = count;
+    __atomic_store_n( &ps4_server_zorder.seq, ps4_server_zorder.seq + 1, __ATOMIC_SEQ_CST );
+}
+#endif
+
 /* link a window at the right place in the siblings list */
 static int link_window( struct window *win, struct window *previous )
 {
@@ -398,6 +424,9 @@ static int link_window( struct window *win, struct window *previous )
     }
 
     win->is_linked = 1;
+#ifdef __PS4_WINE__
+    if (old_prev != win->entry.prev) ps4_zorder_changed( win );
+#endif
     return old_prev != win->entry.prev;
 }
 
@@ -3055,6 +3084,9 @@ DECL_HANDLER(update_window_zorder)
         {
             list_remove( &win->entry );
             list_add_before( &ptr->entry, &win->entry );
+#ifdef __PS4_WINE__
+            ps4_zorder_changed( win );
+#endif
         }
         break;
     }

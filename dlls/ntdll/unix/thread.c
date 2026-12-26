@@ -1134,6 +1134,7 @@ extern void ps4_guard_own_priority( int tid, int priority );  /* (ps4-kit's star
 
 static TEB *ps4_main_teb;  /* the process's first thread (NULL: WINEPS4_MAIN_FIRST isn't on, or it has ended) */
 static pthread_t ps4_main_pthread;  /* (its ntdll_thread_data has none: nobody joins it) */
+static int ps4_main_prio = 695;     /* the one it was last given */
 
 static int ps4_priority_for( const TEB *teb, int base )
 {
@@ -1200,6 +1201,7 @@ static void ps4_set_priority( TEB *teb, int base )
     const int prio = ps4_priority_for( teb, base );
 
     if (!thread) return;  /* (not started yet: start_thread sets it) */
+    if (teb == ps4_main_teb) ps4_main_prio = prio;
     ps4_guard_own_priority( teb == NtCurrentTeb() ? pthread_getthreadid_np() : ps4_teb_tid( teb ), prio );
     scePthreadSetprio( thread, prio );
 }
@@ -1267,6 +1269,22 @@ static void ps4_windows_priority( HANDLE handle, BOOL starting, BOOL told )
     ps4_set_priority( teb, base );
 }
 
+/* SwitchToThread and Sleep(0) (sync.c). The PS4 yields to threads of the same or a higher priority only: a first
+ * thread that goes before the others steps back among them for it (v01.62). */
+void ps4_yield(void)
+{
+    TEB *teb = ps4_main_teb;
+
+    if (!teb || teb != NtCurrentTeb())
+    {
+        sched_yield();
+        return;
+    }
+    scePthreadSetprio( ps4_main_pthread, ps4_main_prio + 5 );
+    sched_yield();
+    scePthreadSetprio( ps4_main_pthread, ps4_main_prio );
+}
+
 /* (v01.58) WINEPS4_MAIN_FIRST=1 (Settings > Diagnostics > Main thread first; off by default, meant for one game's
  * settings): the process's first thread, which runs a game's logic and its window in nearly every engine, goes
  * before its other threads of the same Windows priority (5 of the PS4's steps, half of one of Windows'): with as
@@ -1274,12 +1292,31 @@ static void ps4_windows_priority( HANDLE handle, BOOL starting, BOOL told )
  * When it sleeps, its core is the others' at once. Not for every program: the PS4 yields to threads of the same or
  * a higher priority only, so a first thread that waits for its workers with SwitchToThread or Sleep(0) no longer
  * gives them its core. SetThreadPriority works on the first thread only with it on (its pthread isn't known here
- * otherwise, as before v01.58). */
+ * otherwise, as before v01.58).
+ *
+ * (v01.62) On by itself for a 64-bit game in light mode (WINEPS4_MAIN_FIRST=0: off): ps4_yield gives the others its
+ * core after all. Not for a 32-bit one, whose yields go straight to the kernel (wow64.dll's fast yields). */
+extern int ps4_is_game_image( const char *image );
+static BOOL ps4_main_first_by_itself(void)
+{
+    const char *light = getenv( "WINEPS4_LIGHT_MODE" );
+    const UNICODE_STRING *image = peb->ProcessParameters ? &peb->ProcessParameters->ImagePathName : NULL;
+    char name[64];
+    unsigned int len, start = 0, i, n = 0;
+
+    if ((light && !strcmp( light, "0" )) || !image || !image->Buffer || is_wow64()) return FALSE;
+    len = image->Length / sizeof(WCHAR);
+    for (i = 0; i < len; i++) if (image->Buffer[i] == '\\' || image->Buffer[i] == '/') start = i + 1;
+    for (i = start; i < len && n < sizeof(name) - 1; i++) name[n++] = image->Buffer[i] < 0x80 ? (char)image->Buffer[i] : '?';
+    name[n] = 0;
+    return ps4_is_game_image( name );
+}
+
 void ps4_main_thread_first(void)
 {
     const char *env = getenv( "WINEPS4_MAIN_FIRST" );
 
-    if (!env || strcmp( env, "1" )) return;
+    if (env && *env ? strcmp( env, "1" ) != 0 : !ps4_main_first_by_itself()) return;
     ps4_main_pthread = pthread_self();
     ps4_main_teb = NtCurrentTeb();
     ps4_set_priority( ps4_main_teb, 0 );

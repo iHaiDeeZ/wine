@@ -1817,6 +1817,11 @@ static void ps4_web_helper_wait(void)
     unsigned int waited = 0;
 
     if ((setting && !strcmp( setting, "0" )) || !image || !image->Buffer) return;
+    if (getenv( "WINEPS4_WEB_HOLD" ))  /* (v01.62, light mode: port/ps4_spawn_desk.c ends it when there is room) */
+    {
+        delay.QuadPart = -10000000;
+        for (;;) NtDelayExecution( FALSE, &delay );
+    }
     ps4_ascii_name( image->Buffer, image->Length, self, sizeof(self) );
     if (!ps4_is_web_helper( self ) || !ps4_game_running( game, sizeof(game) )) return;
     MESSAGE( "wineps4: process %d: %s waits while %s runs (a game): its launcher's window comes back when the "

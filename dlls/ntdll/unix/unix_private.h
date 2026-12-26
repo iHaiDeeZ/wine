@@ -142,6 +142,7 @@ C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct ntdll_thread_data, sys
 #ifdef __PS4_WINE__
 extern void ps4_forget_handle( HANDLE handle );
 extern void ps4_main_thread_first(void);
+extern void ps4_yield(void);
 #endif
 
 static inline struct ntdll_thread_data *ntdll_get_thread_data(void)
