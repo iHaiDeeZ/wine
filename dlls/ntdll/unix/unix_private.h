@@ -123,6 +123,9 @@ struct ntdll_thread_data
     PRTL_THREAD_START_ROUTINE start;         /* thread entry point */
     void                     *param;         /* thread entry point parameter */
     void                     *jmp_buf;       /* setjmp buffer for exception handling */
+#ifdef __PS4_WINE__
+    int                       ps4_base;      /* (v01.58) the priority the thread gave itself (thread.c); 0: none */
+#endif
 };
 
 C_ASSERT( sizeof(struct ntdll_thread_data) <= sizeof(((TEB *)0)->GdiTebBatch) );
@@ -134,6 +137,11 @@ C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct ntdll_thread_data, sys
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct ntdll_thread_data, syscall_table ) == 0x214 );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct ntdll_thread_data, syscall_frame ) == 0x218 );
 C_ASSERT( offsetof( TEB, GdiTebBatch ) + offsetof( struct ntdll_thread_data, syscall_trace ) == 0x21c );
+#endif
+
+#ifdef __PS4_WINE__
+extern void ps4_forget_handle( HANDLE handle );
+extern void ps4_main_thread_first(void);
 #endif
 
 static inline struct ntdll_thread_data *ntdll_get_thread_data(void)

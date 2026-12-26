@@ -1876,6 +1876,7 @@ void server_init_process_done(void)
     assert( !status );
 #ifdef __PS4_WINE__
     ps4_web_helper_wait();
+    ps4_main_thread_first();
 #endif
     signal_start_thread( main_image_info.TransferAddress, peb, suspend, NtCurrentTeb() );
 }
@@ -1977,6 +1978,9 @@ NTSTATUS WINAPI NtDuplicateObject( HANDLE source_process, HANDLE source, HANDLE 
     {
         fd = remove_fd_from_cache( source );
         close_inproc_sync( source );
+#ifdef __PS4_WINE__
+        ps4_forget_handle( source );
+#endif
     }
 
     SERVER_START_REQ( dup_handle )
@@ -2051,6 +2055,9 @@ NTSTATUS WINAPI NtClose( HANDLE handle )
      * retrieve it again */
     fd = remove_fd_from_cache( handle );
     close_inproc_sync( handle );
+#ifdef __PS4_WINE__
+    ps4_forget_handle( handle );
+#endif
 
     SERVER_START_REQ( close_handle )
     {

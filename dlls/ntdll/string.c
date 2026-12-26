@@ -32,6 +32,7 @@
 #include "winbase.h"
 #include "winnls.h"
 #include "winternl.h"
+#include "wine/ps4_fastmem.h"
 #include "ntdll_misc.h"
 
 
@@ -67,6 +68,22 @@ static const unsigned short ctypes[257] =
 };
 
 
+/* WinePS4 (v01.58): Settings > Diagnostics > Fast memory copies (WINEPS4_FAST_COPY=0: byte by byte, as before) */
+static BOOL slow_copy;
+
+void init_fast_copy(void)
+{
+    UNICODE_STRING env = RTL_CONSTANT_STRING( L"WINEPS4_FAST_COPY" ), value;
+    WCHAR buffer[4];
+
+    value.Buffer = buffer;
+    value.Length = 0;
+    value.MaximumLength = sizeof(buffer);
+    if (!RtlQueryEnvironmentVariable_U( NULL, &env, &value ) && value.Length == sizeof(WCHAR))
+        slow_copy = buffer[0] == '0';
+}
+
+
 /*********************************************************************
  *                  memchr   (NTDLL.@)
  */
@@ -86,6 +103,9 @@ int __cdecl memcmp( const void *ptr1, const void *ptr2, size_t n )
 {
     const unsigned char *p1, *p2;
 
+#ifdef PS4_FASTMEM
+    if (!slow_copy) return ps4_fast_memcmp( ptr1, ptr2, n );
+#endif
     for (p1 = ptr1, p2 = ptr2; n; n--, p1++, p2++)
     {
         if (*p1 < *p2) return -1;
@@ -106,6 +126,9 @@ void * __cdecl memcpy( void *dst, const void *src, size_t n )
     unsigned char *d = dst;
     const unsigned char *s = src;
 
+#ifdef PS4_FASTMEM
+    if (!slow_copy) return ps4_fast_memmove( dst, src, n );
+#endif
     if ((size_t)dst - (size_t)src >= n)
     {
         while (n--) *d++ = *s++;
@@ -128,6 +151,9 @@ void * __cdecl memmove( void *dst, const void *src, size_t n )
     unsigned char *d = dst;
     const unsigned char *s = src;
 
+#ifdef PS4_FASTMEM
+    if (!slow_copy) return ps4_fast_memmove( dst, src, n );
+#endif
     if ((size_t)dst - (size_t)src >= n)
     {
         while (n--) *d++ = *s++;
@@ -217,6 +243,9 @@ void *__cdecl memset( void *dst, int c, size_t n )
         *(unaligned_ui64 *)(d + n - 24) = v;
         if (n <= 64) return dst;
 
+#ifdef PS4_FASTMEM
+        if (!slow_copy) return ps4_fast_memset64( dst, c, n );
+#endif
         n = (n - a) & ~0x1f;
         memset_aligned_32( d + a, v, n );
         return dst;

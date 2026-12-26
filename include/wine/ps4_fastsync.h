@@ -13,11 +13,11 @@
 #define PS4FS_WAITS      2048         /* wait blocks: threads waiting at once */
 #define PS4FS_MAX_WAIT   64
 #define PS4FS_ID_BASE    0x40000000
-#define PS4FS_MAGIC      0x4e535950   /* (v01.57: the lock word names its holder's process) */
+#define PS4FS_MAGIC      0x4e535951   /* (v01.58: the objects count the blocks that wait on them) */
 
-/* the private NtQueryInformationProcess class wow64.dll asks the table's place with (v01.57: 0x5034 before,
- * so that a wow64.dll of an older package, which knows the older lock word, gets no fast path) */
-#define PS4FS_INFO_CLASS 0x5035
+/* the private NtQueryInformationProcess class wow64.dll asks the table's place with (v01.58: 0x5037, 0x5035
+ * and 0x5034 before, so that a wow64.dll of an older package, which knows the older table, gets no fast path) */
+#define PS4FS_INFO_CLASS 0x5037
 /* (v01.57) the one ntdll.dll itself asks for the timer below with (struct ps4fs_timer), fast waits or not */
 #define PS4FS_TIMER_CLASS 0x5036
 
@@ -30,13 +30,16 @@ struct ps4fs_obj
     unsigned int a;       /* sem: count; mutex: count; event: signaled */
     unsigned int b;       /* sem: max; mutex: owner; event: manual */
     unsigned int dead;    /* mutex: its owner died holding it */
-    unsigned int pad[3];
+    /* (v01.58) by the slot, whatever object it holds: these outlive the object */
+    unsigned int waits;   /* how often the blocks in the list name this slot */
+    unsigned int waiter;  /* waits 1: the block that does (index + 1), if known */
+    unsigned int pad;
 };
 
 struct ps4fs_wait
 {
     volatile unsigned int state;   /* 0: waiting; 1: done (result set, out of the list) */
-    unsigned int used;
+    volatile unsigned int used;    /* 0: free; its thread's ticket (v01.58: who swaps it for 0 frees the block) */
     unsigned int next, prev;       /* the list of waiting blocks (index + 1; 0: none) */
     unsigned int tid;
     int          pid;
@@ -67,7 +70,9 @@ struct ps4fs_head
     volatile unsigned int n_pe_qpc, n_pe_yield;  /* (v01.17) wow64.dll's timer reads and yields */
     unsigned int n_broken;          /* (v01.57; since the table was made) times the lock was taken from a dead process */
     int server_pid;                 /* (v01.57) wineserver's process, which lives as long as the table */
-    unsigned int pad[1024 - 23];
+    unsigned int plain;             /* (v01.58) 1: every signal walks the whole list, wakes under the lock, as before */
+    volatile unsigned int n_walked; /* (v01.58) blocks looked at by signals, since the last report */
+    unsigned int pad[1024 - 25];
 };
 
 /* what wow64.dll is told (PS4FS_INFO_CLASS); head NULL: no fast path */
@@ -172,8 +177,25 @@ static inline int ps4fs_process_gone( const struct ps4fs_head *h, int pid )
            h->server_pid && ps4fs_syscall( PS4FS_SYS_kill, h->server_pid, 0, 0, 0, 0 ) != -PS4FS_ESRCH;
 }
 
+/* (v01.58) threads to wake once the table's lock is given back */
+struct ps4fs_wakes
+{
+    unsigned int           count;
+    volatile unsigned int *state[15];
+};
+
+static inline void ps4fs_wake_all( struct ps4fs_wakes *wakes )
+{
+    unsigned int i;
+
+    for (i = 0; i < wakes->count; i++) ps4fs_wake( wakes->state[i], 1 );
+    wakes->count = 0;
+}
+
 static inline int ps4fs_try_meet( struct ps4fs_head *h, struct ps4fs_obj *objs, struct ps4fs_wait *waits,
-                                  struct ps4fs_wait *w, int wake );
+                                  struct ps4fs_wait *w, struct ps4fs_wakes *wakes );
+static inline void ps4fs_list_add( struct ps4fs_head *h, struct ps4fs_obj *objs, struct ps4fs_wait *waits,
+                                   struct ps4fs_wait *w );
 
 /* (v01.57) the lock was taken from a process that died holding it, anywhere in the middle of its work: the list
  * of waiting blocks is made again from the blocks themselves (in the order they were given out), without that
@@ -182,10 +204,13 @@ static __attribute__((noinline,unused)) void ps4fs_repair( struct ps4fs_head *h,
 {
     struct ps4fs_obj *objs = (struct ps4fs_obj *)(h + 1);
     struct ps4fs_wait *waits = (struct ps4fs_wait *)(objs + PS4FS_SLOTS), *w;
+    struct ps4fs_wakes wakes;
     unsigned int i, k, next;
 
+    wakes.count = 0;
     h->n_broken++;
     h->head = h->tail = 0;
+    for (i = 0; i < PS4FS_SLOTS; i++) objs[i].waits = objs[i].waiter = 0;
     for (k = 0; k < PS4FS_WAITS; k++)
     {
         i = (h->next_wait + k) % PS4FS_WAITS;
@@ -198,16 +223,14 @@ static __attribute__((noinline,unused)) void ps4fs_repair( struct ps4fs_head *h,
             continue;
         }
         if (w->state) continue;  /* (met: its thread is about to see it) */
-        w->next = 0;
-        w->prev = h->tail;
-        if (h->tail) waits[h->tail - 1].next = i + 1; else h->head = i + 1;
-        h->tail = i + 1;
+        ps4fs_list_add( h, objs, waits, w );
     }
     for (i = h->head; i; i = next)
     {
         next = waits[i - 1].next;
-        ps4fs_try_meet( h, objs, waits, &waits[i - 1], 1 );
+        ps4fs_try_meet( h, objs, waits, &waits[i - 1], &wakes );
     }
+    ps4fs_wake_all( &wakes );
 }
 
 static inline void ps4fs_lock( struct ps4fs_head *h, unsigned int tid, int pid )
@@ -318,16 +341,53 @@ static inline int ps4fs_take( struct ps4fs_obj *o, unsigned int tid )
     return abandoned;
 }
 
-static inline void ps4fs_list_remove( struct ps4fs_head *h, struct ps4fs_wait *waits, struct ps4fs_wait *w )
+/* (v01.58) A signal looked through every block in the list for those that wait on its object: every sleeping
+ * wait of every process, a cache line or two each, with the table's one lock held. The slots count the blocks
+ * that name them now, and remember the block if it is the only one: a signal no one waits for looks at none,
+ * and most others at one. */
+static inline void ps4fs_count_in( struct ps4fs_obj *objs, unsigned int id, unsigned int block )
 {
+    struct ps4fs_obj *o = &objs[id & (PS4FS_SLOTS - 1)];
+
+    o->waiter = o->waits++ ? 0 : block;
+}
+
+static inline void ps4fs_count_out( struct ps4fs_obj *objs, unsigned int id )
+{
+    struct ps4fs_obj *o = &objs[id & (PS4FS_SLOTS - 1)];
+
+    if (o->waits) o->waits--;
+    o->waiter = 0;
+}
+
+static inline void ps4fs_list_add( struct ps4fs_head *h, struct ps4fs_obj *objs, struct ps4fs_wait *waits,
+                                   struct ps4fs_wait *w )
+{
+    const unsigned int me = (unsigned int)(w - waits) + 1;
+    unsigned int i;
+
+    w->next = 0;
+    w->prev = h->tail;
+    if (h->tail) waits[h->tail - 1].next = me; else h->head = me;
+    h->tail = me;
+    for (i = 0; i < w->count; i++) ps4fs_count_in( objs, w->objs[i], me );
+    if (w->alert) ps4fs_count_in( objs, w->alert, me );
+}
+
+static inline void ps4fs_list_remove( struct ps4fs_head *h, struct ps4fs_obj *objs, struct ps4fs_wait *waits,
+                                      struct ps4fs_wait *w )
+{
+    unsigned int i;
+
+    for (i = 0; i < w->count; i++) ps4fs_count_out( objs, w->objs[i] );
+    if (w->alert) ps4fs_count_out( objs, w->alert );
     if (w->prev) waits[w->prev - 1].next = w->next; else h->head = w->next;
     if (w->next) waits[w->next - 1].prev = w->prev; else h->tail = w->prev;
     w->next = w->prev = 0;
 }
 
-/* tries to meet a waiting block now; 1: met, out of the list (and woken if another's) */
-static inline int ps4fs_try_meet( struct ps4fs_head *h, struct ps4fs_obj *objs, struct ps4fs_wait *waits,
-                                  struct ps4fs_wait *w, int wake )
+/* what a block waits for is there: takes it and fills in the answer; 1: it was. The list isn't touched */
+static inline int ps4fs_take_for( struct ps4fs_obj *objs, struct ps4fs_wait *w )
 {
     struct ps4fs_obj *o;
     unsigned int i;
@@ -341,7 +401,7 @@ static inline int ps4fs_try_meet( struct ps4fs_head *h, struct ps4fs_obj *objs, 
             w->abandoned = 0;
             for (i = 0; i < w->count; i++) w->abandoned |= ps4fs_take( ps4fs_get( objs, w->objs[i] ), w->tid );
             w->result = 0;
-            goto met;
+            return 1;
         }
     }
     else
@@ -352,7 +412,7 @@ static inline int ps4fs_try_meet( struct ps4fs_head *h, struct ps4fs_obj *objs, 
             {
                 w->abandoned = ps4fs_take( o, w->tid );
                 w->result = i;
-                goto met;
+                return 1;
             }
         }
     }
@@ -361,51 +421,64 @@ static inline int ps4fs_try_meet( struct ps4fs_head *h, struct ps4fs_obj *objs, 
         ps4fs_take( o, w->tid );
         w->abandoned = 0;
         w->result = w->count;
-        goto met;
+        return 1;
     }
     return 0;
+}
 
-met:
-    ps4fs_list_remove( h, waits, w );
+/* tries to meet a waiting block now; 1: met, out of the list (and its thread to be woken, if it is another's) */
+static inline int ps4fs_try_meet( struct ps4fs_head *h, struct ps4fs_obj *objs, struct ps4fs_wait *waits,
+                                  struct ps4fs_wait *w, struct ps4fs_wakes *wakes )
+{
+    if (!ps4fs_take_for( objs, w )) return 0;
+    ps4fs_list_remove( h, objs, waits, w );
     __sync_synchronize();
     w->state = 1;
-    if (wake)
+    /* (v01.58) The thread wakes after the unlock: it ran into the lock that its waker still held, spun and went
+     * to sleep again. The block may be another wait's by then: that thread looks at its word and sleeps on. */
+    if (wakes)
     {
-        ps4fs_wake( &w->state, 1 );
+        if (h->plain || wakes->count == sizeof(wakes->state) / sizeof(wakes->state[0])) ps4fs_wake( &w->state, 1 );
+        else wakes->state[wakes->count++] = &w->state;
         h->n_woken++;
     }
     return 1;
 }
 
-static inline int ps4fs_waits_on( const struct ps4fs_wait *w, unsigned int id )
+/* how often a block names an object */
+static inline unsigned int ps4fs_waits_on( const struct ps4fs_wait *w, unsigned int id )
 {
-    unsigned int i;
-    if (w->alert == id) return 1;
-    for (i = 0; i < w->count; i++) if (w->objs[i] == id) return 1;
-    return 0;
+    unsigned int i, n = w->alert == id;
+
+    for (i = 0; i < w->count; i++) n += w->objs[i] == id;
+    return n;
 }
 
 /* an object may be takeable now: meet the blocks that wait on it, first come first */
 static inline void ps4fs_wake_waiters( struct ps4fs_head *h, struct ps4fs_obj *objs, struct ps4fs_wait *waits,
-                                       unsigned int id )
+                                       unsigned int id, struct ps4fs_wakes *wakes )
 {
-    unsigned int i = h->head;
+    struct ps4fs_obj *o = &objs[id & (PS4FS_SLOTS - 1)];
+    unsigned int i = h->head, left = h->plain ? ~0u : o->waits, walked = 0, n;
 
-    while (i)
+    if (left == 1 && o->waiter) i = o->waiter;
+    while (i && left)
     {
         struct ps4fs_wait *w = &waits[i - 1];
         unsigned int next = w->next;
-        struct ps4fs_obj *o;
 
-        if (ps4fs_waits_on( w, id ))
+        walked++;
+        if ((n = ps4fs_waits_on( w, id )))
         {
-            ps4fs_try_meet( h, objs, waits, w, 1 );
+            left -= n < left ? n : left;
+            ps4fs_try_meet( h, objs, waits, w, wakes );
             /* nothing left to take? (a mutex now held may still be taken by its owner's other waits) */
-            if (!(o = ps4fs_get( objs, id ))) break;
+            if (!ps4fs_get( objs, id )) break;
             if (o->type != PS4FS_MUTEX && !o->a) break;
         }
         i = next;
     }
+    h->n_walked += walked;
 }
 
 #endif /* __WINE_PS4_FASTSYNC_H */

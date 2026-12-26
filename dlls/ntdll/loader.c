@@ -4638,6 +4638,7 @@ void loader_init( CONTEXT *context, void **entry )
         init_user_process_params();
         load_global_options();
         version_init();
+        init_fast_copy();
         open_known_dll_ntdir();
 
         default_load_path = peb->ProcessParameters->DllPath.Buffer;

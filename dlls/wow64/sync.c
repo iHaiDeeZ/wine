@@ -96,10 +96,11 @@ static inline unsigned int fs_me( unsigned int tid )
     return 0x80000000u | tid;
 }
 
-static void fs_unlock(void)
+static void fs_unlock( struct ps4fs_wakes *wakes )
 {
     unsigned int sigs = ps4fs_unlock( fs.head );
 
+    if (wakes) ps4fs_wake_all( wakes );  /* (v01.58) after the unlock, before a signal can suspend this thread */
     if (sigs)  /* signals that came meanwhile: sent again (as the Unix side's pthread_kill) */
     {
         long long self = 0;
@@ -186,7 +187,7 @@ static NTSTATUS fs_wait( DWORD count, const HANDLE *handles, BOOL all, BOOLEAN a
     }
     if (ret != STATUS_NOT_IMPLEMENTED) fs.head->n_pe++;
 done:
-    fs_unlock();
+    fs_unlock( NULL );
     return ret;
 }
 
@@ -199,6 +200,7 @@ static NTSTATUS fs_signal( HANDLE handle, enum fs_op op, ULONG count, LONG *prev
     static const unsigned int want_access[] = { EVENT_MODIFY_STATE, EVENT_MODIFY_STATE, 0, SEMAPHORE_MODIFY_STATE };
     unsigned int id, access, tid;
     unsigned short type;
+    struct ps4fs_wakes wakes;
     struct ps4fs_obj *o;
     NTSTATUS ret = STATUS_NOT_IMPLEMENTED;
     LONG before = 0;
@@ -208,6 +210,7 @@ static NTSTATUS fs_signal( HANDLE handle, enum fs_op op, ULONG count, LONG *prev
     if (op == FS_RELEASE_SEM && !count) return STATUS_NOT_IMPLEMENTED;
     tid = HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
 
+    wakes.count = 0;
     ps4fs_lock( fs.head, fs_me( tid ), fs.pid );
     if (!(o = ps4fs_get( fs.objs, id )) || !fs_type_matches( type, o )) goto done;
     switch (op)
@@ -215,7 +218,7 @@ static NTSTATUS fs_signal( HANDLE handle, enum fs_op op, ULONG count, LONG *prev
     case FS_SET:
         before = o->a;
         o->a = 1;
-        ps4fs_wake_waiters( fs.head, fs.objs, fs.waits, id );
+        ps4fs_wake_waiters( fs.head, fs.objs, fs.waits, id, &wakes );
         ret = STATUS_SUCCESS;
         break;
     case FS_RESET:
@@ -233,7 +236,7 @@ static NTSTATUS fs_signal( HANDLE handle, enum fs_op op, ULONG count, LONG *prev
         if (!--o->a)
         {
             o->b = 0;
-            ps4fs_wake_waiters( fs.head, fs.objs, fs.waits, id );
+            ps4fs_wake_waiters( fs.head, fs.objs, fs.waits, id, &wakes );
         }
         ret = STATUS_SUCCESS;
         break;
@@ -241,13 +244,13 @@ static NTSTATUS fs_signal( HANDLE handle, enum fs_op op, ULONG count, LONG *prev
         if (o->a + count < o->a || o->a + count > o->b) break;  /* (over its maximum: the normal way says so) */
         before = o->a;
         o->a += count;
-        ps4fs_wake_waiters( fs.head, fs.objs, fs.waits, id );
+        ps4fs_wake_waiters( fs.head, fs.objs, fs.waits, id, &wakes );
         ret = STATUS_SUCCESS;
         break;
     }
     if (ret != STATUS_NOT_IMPLEMENTED) fs.head->n_pe++;
 done:
-    fs_unlock();
+    fs_unlock( &wakes );
     if (!ret && prev) *prev = before;
     return ret;
 }

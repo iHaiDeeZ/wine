@@ -418,6 +418,13 @@ static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_
         args.pad = 1;  /* a poll: port/ps4_ntsync.c answers it without the clock (and the lock, if it can) */
     }
 #endif
+#ifdef __PS4_WINE__
+    else if (timeout->QuadPart < 0)
+    {
+        args.pad = 2;  /* (v01.58) from now on: it reads the clock only if the wait sleeps */
+        args.timeout = -timeout->QuadPart * 100;
+    }
+#endif
     else if (timeout->QuadPart <= 0)
     {
         clock_gettime( CLOCK_MONOTONIC, &now );
@@ -438,6 +445,7 @@ static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_
     if (type != WaitAll || count == 1) request = NTSYNC_IOC_WAIT_ANY;
     else request = NTSYNC_IOC_WAIT_ALL;
 
+    /* (port/ps4_ntsync.c never fails with EINTR) */
     do { ret = NTSYNC_IOCTL( device, request, &args ); }
     while (ret < 0 && errno == EINTR);
 

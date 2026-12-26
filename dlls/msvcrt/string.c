@@ -32,6 +32,7 @@
 #include "bnum.h"
 #include "winnls.h"
 #include "wine/asm.h"
+#include "wine/ps4_fastmem.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(msvcrt);
@@ -2771,6 +2772,9 @@ int __cdecl memcmp(const void *ptr1, const void *ptr2, size_t n)
     size_t align;
     int result;
 
+#ifdef PS4_FASTMEM
+    if (sse2_supported && !slow_copy) return ps4_fast_memcmp(ptr1, ptr2, n);
+#endif
     if (n < sizeof(uint64_t))
         return memcmp_bytes(p1, p2, n);
 
@@ -3053,7 +3057,8 @@ __ASM_GLOBAL_FUNC( sse2_memmove,
 void * __cdecl memmove(void *dst, const void *src, size_t n)
 {
 #if defined(__x86_64__) && !defined(__arm64ec__)
-    return sse2_memmove(dst, src, n);
+    if (slow_copy) return sse2_memmove(dst, src, n);
+    return ps4_fast_memmove(dst, src, n);
 #else
     unsigned char *d = dst;
     const unsigned char *s = src;
@@ -3061,7 +3066,7 @@ void * __cdecl memmove(void *dst, const void *src, size_t n)
 
 #ifdef __i386__
     if (sse2_supported)
-        return sse2_memmove(dst, src, n);
+        return slow_copy ? sse2_memmove(dst, src, n) : ps4_fast_memmove(dst, src, n);
 #endif
 
     if (!n) return dst;
@@ -3214,6 +3219,9 @@ void *__cdecl memset(void *dst, int c, size_t n)
         *(unaligned_ui64 *)(d + n - 24) = v;
         if (n <= 64) return dst;
 
+#ifdef PS4_FASTMEM
+        if (sse2_supported && !slow_copy) return ps4_fast_memset64(dst, c, n);
+#endif
         n = (n - a) & ~0x1f;
         memset_aligned_32(d + a, v, n);
         return dst;

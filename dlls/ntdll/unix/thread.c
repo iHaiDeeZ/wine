@@ -1132,13 +1132,112 @@ extern int ps4_new_thread_priority;
 extern int ps4_teb_tid( void *teb );  /* (port/ps4_wine_port.c) */
 extern void ps4_guard_own_priority( int tid, int priority );  /* (ps4-kit's starvation guard) */
 
-static void ps4_windows_priority( HANDLE handle, BOOL starting )
+static TEB *ps4_main_teb;  /* the process's first thread (NULL: WINEPS4_MAIN_FIRST isn't on, or it has ended) */
+static pthread_t ps4_main_pthread;  /* (its ntdll_thread_data has none: nobody joins it) */
+
+static int ps4_priority_for( const TEB *teb, int base )
+{
+    const int program = ps4_new_thread_priority > 0 ? ps4_new_thread_priority : 700;
+    static int low_is_normal = -1;
+    int prio;
+
+    if (base >= 15) prio = program - 40;
+    else if (base <= -15) prio = program + 40;
+    else prio = program - 10 * base;
+    if (teb == ps4_main_teb && base > -15) prio -= 5;
+    if (prio < 650) prio = 650;
+    if (prio > 767) prio = 767;
+    if (low_is_normal < 0)
+    {
+        const char *env = getenv( "WINEPS4_LOW_PRIORITY" );
+        low_is_normal = env && !strcmp( env, "normal" );
+    }
+    if (low_is_normal && prio > program) prio = program;
+    return prio;
+}
+
+/* (v01.58) UnrealEngine 5's workers move themselves between normal and below normal around every task (about 27
+ * times a frame), and each time was two requests to wineserver: one to say so, one to ask whose handle it was.
+ * A thread that sets its own priority now keeps the value itself and tells no one; whoever asks for it in this
+ * process gets it from there (ps4_own_base). Its handles are remembered once a request has told whose they are,
+ * until they are closed. WINEPS4_QUICK_PRIORITY=0: two requests, as before. */
+#define PS4_OWN_BASE   0x1000  /* + the value (ntdll_thread_data's ps4_base; 0: nothing kept, wineserver knows) */
+#define PS4_ASK_SERVER 1       /* time critical or idle, which wineserver works out the priority of: the next one too */
+
+static unsigned long long ps4_own_handles[64];  /* thread id << 32 | handle */
+#define PS4_OWN_HANDLE( tid, handle ) ((unsigned long long)(tid) << 32 | (HandleToULong( handle ) & ~3u))
+
+static BOOL ps4_quick_priority(void)
+{
+    static int quick = -1;
+
+    if (quick < 0)
+    {
+        const char *env = getenv( "WINEPS4_QUICK_PRIORITY" );
+        quick = !(env && !strcmp( env, "0" ));
+    }
+    return quick;
+}
+
+static unsigned long long *ps4_own_handle_slot( HANDLE handle )
+{
+    return &ps4_own_handles[(HandleToULong( handle ) >> 2) % ARRAY_SIZE(ps4_own_handles)];
+}
+
+/* the handle is being closed (dlls/ntdll/unix/server.c) */
+void ps4_forget_handle( HANDLE handle )
+{
+    unsigned long long *slot = ps4_own_handle_slot( handle ), old = __atomic_load_n( slot, __ATOMIC_SEQ_CST );
+
+    if (old && (unsigned int)old == (HandleToULong( handle ) & ~3u))
+        __atomic_compare_exchange_n( slot, &old, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST );
+}
+
+static void ps4_set_priority( TEB *teb, int base )
+{
+    const struct ntdll_thread_data *data = (const struct ntdll_thread_data *)&teb->GdiTebBatch;
+    const pthread_t thread = teb == ps4_main_teb ? ps4_main_pthread : data->pthread_id;
+    const int prio = ps4_priority_for( teb, base );
+
+    if (!thread) return;  /* (not started yet: start_thread sets it) */
+    ps4_guard_own_priority( teb == NtCurrentTeb() ? pthread_getthreadid_np() : ps4_teb_tid( teb ), prio );
+    scePthreadSetprio( thread, prio );
+}
+
+/* the current thread's own priority, with no request; FALSE: the normal way */
+static BOOL ps4_set_own_priority( HANDLE handle, int base )
+{
+    if (base < THREAD_PRIORITY_LOWEST || base > THREAD_PRIORITY_HIGHEST || !ps4_quick_priority()) return FALSE;
+    if (ntdll_get_thread_data()->ps4_base == PS4_ASK_SERVER) return FALSE;
+    if (handle != GetCurrentThread() && __atomic_load_n( ps4_own_handle_slot( handle ), __ATOMIC_SEQ_CST ) !=
+        PS4_OWN_HANDLE( GetCurrentThreadId(), handle )) return FALSE;
+    ntdll_get_thread_data()->ps4_base = PS4_OWN_BASE + base;
+    ps4_set_priority( NtCurrentTeb(), base );
+    return TRUE;
+}
+
+/* what wineserver says of a thread of this process, put right */
+static void ps4_own_base( THREAD_BASIC_INFORMATION *info )
+{
+    const TEB *teb = info->TebBaseAddress;
+    int base;
+
+    if (!teb || info->ExitStatus != STATUS_PENDING) return;
+    if (HandleToULong( info->ClientId.UniqueProcess ) != HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess )) return;
+    base = ((const struct ntdll_thread_data *)&teb->GdiTebBatch)->ps4_base;
+    if (!base || base == PS4_ASK_SERVER) return;
+    base -= PS4_OWN_BASE;
+    info->Priority += base - info->BasePriority;
+    info->BasePriority = base;
+}
+
+/* told: wineserver has just been told the handle's thread's priority */
+static void ps4_windows_priority( HANDLE handle, BOOL starting, BOOL told )
 {
     struct ntdll_thread_data *data;
     unsigned int status;
     TEB *teb = NULL;
-    int pid = 0, base = 0, running = 0, program, prio;
-    static int low_is_normal = -1;
+    int pid = 0, base = 0, running = 0;
 
     SERVER_START_REQ( get_thread_info )
     {
@@ -1154,22 +1253,36 @@ static void ps4_windows_priority( HANDLE handle, BOOL starting )
     SERVER_END_REQ;
     if (status || !teb || !running || pid != HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess )) return;
     data = (struct ntdll_thread_data *)&teb->GdiTebBatch;
-    if (!data->pthread_id) return;
-    program = ps4_new_thread_priority > 0 ? ps4_new_thread_priority : 700;
-    if (base >= 15) prio = program - 40;
-    else if (base <= -15) prio = program + 40;
-    else prio = program - 10 * base;
-    if (prio < 650) prio = 650;
-    if (prio > 767) prio = 767;
-    if (low_is_normal < 0)
+    if (told)
     {
-        const char *env = getenv( "WINEPS4_LOW_PRIORITY" );
-        low_is_normal = env && !strcmp( env, "normal" );
+        data->ps4_base = base >= 15 || base <= -15 ? PS4_ASK_SERVER : 0;
+        if (teb == NtCurrentTeb() && handle != GetCurrentThread() && ps4_quick_priority())
+            __atomic_store_n( ps4_own_handle_slot( handle ), PS4_OWN_HANDLE( GetCurrentThreadId(), handle ), __ATOMIC_SEQ_CST );
     }
-    if (low_is_normal && prio > program) prio = program;
-    ps4_guard_own_priority( teb == NtCurrentTeb() ? pthread_getthreadid_np() : ps4_teb_tid( teb ), prio );
-    if (starting && !base) return;  /* (it has the program's from its start) */
-    scePthreadSetprio( data->pthread_id, prio );
+    if (starting && !base)  /* (it has the program's from its start) */
+    {
+        ps4_guard_own_priority( pthread_getthreadid_np(), ps4_priority_for( teb, base ) );
+        return;
+    }
+    ps4_set_priority( teb, base );
+}
+
+/* (v01.58) WINEPS4_MAIN_FIRST=1 (Settings > Diagnostics > Main thread first; off by default, meant for one game's
+ * settings): the process's first thread, which runs a game's logic and its window in nearly every engine, goes
+ * before its other threads of the same Windows priority (5 of the PS4's steps, half of one of Windows'): with as
+ * many busy workers as cores it stood ready with no core 4-8% of the time (Granny Remake), and the frame with it.
+ * When it sleeps, its core is the others' at once. Not for every program: the PS4 yields to threads of the same or
+ * a higher priority only, so a first thread that waits for its workers with SwitchToThread or Sleep(0) no longer
+ * gives them its core. SetThreadPriority works on the first thread only with it on (its pthread isn't known here
+ * otherwise, as before v01.58). */
+void ps4_main_thread_first(void)
+{
+    const char *env = getenv( "WINEPS4_MAIN_FIRST" );
+
+    if (!env || strcmp( env, "1" )) return;
+    ps4_main_pthread = pthread_self();
+    ps4_main_teb = NtCurrentTeb();
+    ps4_set_priority( ps4_main_teb, 0 );
 }
 #endif
 
@@ -1192,7 +1305,9 @@ static void start_thread( TEB *teb )
     pthread_setspecific( teb_key, teb );
     server_init_thread( thread_data->start, &suspend );
 #ifdef __PS4_WINE__
-    ps4_windows_priority( GetCurrentThread(), TRUE );
+    if (teb == ps4_main_teb) ps4_main_teb = NULL;  /* (the first thread has ended, this one has its place in memory) */
+    thread_data->ps4_base = 0;
+    ps4_windows_priority( GetCurrentThread(), TRUE, FALSE );
 #endif
     signal_start_thread( thread_data->start, thread_data->param, suspend, teb );
 }
@@ -2245,6 +2360,9 @@ NTSTATUS WINAPI NtQueryInformationThread( HANDLE handle, THREADINFOCLASS class,
         SERVER_END_REQ;
         if (status == STATUS_SUCCESS)
         {
+#ifdef __PS4_WINE__
+            ps4_own_base( &info );
+#endif
             if (is_old_wow64())
             {
                 if (info.TebBaseAddress && is_process_wow64( &info.ClientId ))
@@ -2572,7 +2690,7 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
         }
         SERVER_END_REQ;
 #ifdef __PS4_WINE__
-        if (!status) ps4_windows_priority( handle, FALSE );
+        if (!status) ps4_windows_priority( handle, FALSE, TRUE );
 #endif
         return status;
     }
@@ -2581,6 +2699,9 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
     {
         const DWORD *base_priority = data;
         if (length != sizeof(DWORD)) return STATUS_INVALID_PARAMETER;
+#ifdef __PS4_WINE__
+        if (ps4_set_own_priority( handle, (int)*base_priority )) return STATUS_SUCCESS;
+#endif
         SERVER_START_REQ( set_thread_info )
         {
             req->handle         = wine_server_obj_handle( handle );
@@ -2590,7 +2711,7 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
         }
         SERVER_END_REQ;
 #ifdef __PS4_WINE__
-        if (!status) ps4_windows_priority( handle, FALSE );
+        if (!status) ps4_windows_priority( handle, FALSE, TRUE );
 #endif
         return status;
     }

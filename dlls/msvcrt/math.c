@@ -66,11 +66,16 @@ typedef int (CDECL *MSVCRT_matherr_func)(struct _exception *);
 static MSVCRT_matherr_func MSVCRT_default_matherr_func = NULL;
 
 BOOL sse2_supported;
+BOOL slow_copy;
 static BOOL sse2_enabled;
 
 void msvcrt_init_math( void *module )
 {
+    char value[4];
+
     sse2_supported = IsProcessorFeaturePresent( PF_XMMI64_INSTRUCTIONS_AVAILABLE );
+    /* WinePS4 (v01.58): Settings > Diagnostics > Fast memory copies (WINEPS4_FAST_COPY=0: as before) */
+    slow_copy = GetEnvironmentVariableA( "WINEPS4_FAST_COPY", value, sizeof(value) ) == 1 && value[0] == '0';
 #if _MSVCR_VER <=71
     sse2_enabled = FALSE;
 #else
