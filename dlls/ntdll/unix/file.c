@@ -6199,6 +6199,15 @@ static void ps4fr_note_read( HANDLE handle, ULONG length, UINT total, unsigned i
 #define RA_NEAR       2048      /* what order the reads may come in: this far from the last one in the list (Unreal's came
                                    up to 2000 off from one start to the next) */
 #define RA_BEHIND     256       /* this far behind it, what was read ahead makes room for what comes, when all is in use */
+#define RA_FAR        64        /* reads further ahead in the list than RA_BEHIND move the place there when so many come with
+                                   none near the place: a load, or a game that left a part out and reads a little at a time.
+                                   (16 were too few: a menu read as many pictures in a row that the list has only in the
+                                   level. Waiting costs little: what is there is given from the memory all the same.)
+                                   Not counted: what was read before. Many places of a file
+                                   are read more than once, so they are in the list more than once, and one read again (a
+                                   menu's music, its pictures) was taken for its next time there, up to RA_NEAR further on:
+                                   the place went there at once, and what came before it was thrown away unread, a game's
+                                   whole level while its menu stood idle. (WINEPS4_READ_AHEAD_STEADY=0: as up to v01.57) */
 
 enum ra_state { RA_IDLE, RA_LOADING, RA_READY, RA_DONE };
 
@@ -6233,6 +6242,7 @@ static int ra_top;                         /* the furthest one read ahead */
 static int ra_wanted = -1;                 /* a read the program waits for */
 static int ra_far, ra_far_pos, ra_strange; /* reads in a row elsewhere in the list, not in it */
 static int ra_ahead, ra_ahead_pos;         /* reads in a row that were there, but far ahead */
+static BOOL ra_steady = TRUE;
 static BOOL ra_asleep;                     /* the program is doing something the list doesn't have */
 static unsigned int ra_buffers, ra_used, ra_mapped;
 static int ra_list_fd = -1, ra_head_file = -1;
@@ -6245,9 +6255,11 @@ static unsigned long long ra_text_time;
 static pthread_mutex_t ra_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ra_work = PTHREAD_COND_INITIALIZER, ra_loaded = PTHREAD_COND_INITIALIZER;
 static pthread_once_t ra_once = PTHREAD_ONCE_INIT;
+#define RA_LOOK       2000            /* ms from one look at the free memory to the next */
 #ifdef __PS4_WINE__
 extern unsigned long long ps4_vm_direct_total_free(void);
 #define RA_FREE_FLOOR (640ull << 20)
+#define RA_FREE_LOW   (448ull << 20)  /* a program is refused memory below 256 MiB */
 #endif
 
 static unsigned long long ra_now(void)  /* ms */
@@ -6395,6 +6407,37 @@ static int ra_pick(void)
     return best != -1 ? best : lowest;
 }
 
+/* what was read ahead and not used yet goes, and no more is read (ra_mutex held) */
+static void ra_end(void)
+{
+    ra_buffers = 0;
+    ra_forget( 0, ra_listed, FALSE );
+    ra_first = ra_listed;
+    pthread_cond_broadcast( &ra_loaded );
+}
+
+/* (v01.58) The app is short of memory while some is held here: up to v01.57 the GPU driver's refused buffers ended it by
+ * then (read_ahead_give_back); there are few of those now, and the program's own memory comes from the same pool.
+ * (Asking takes the kernel up to 1024 calls: every RA_LOOK ms, and without ra_mutex, which the program's reads need.) */
+static BOOL ra_short_of_memory(void)
+{
+#ifdef __PS4_WINE__
+    static unsigned long long asked;
+    unsigned long long now, left;
+
+    if (!ra_steady || !ra_used || !ra_buffers || (now = ra_now()) - asked < RA_LOOK) return FALSE;
+    asked = now;
+    pthread_mutex_unlock( &ra_mutex );
+    left = ps4_vm_direct_total_free();
+    pthread_mutex_lock( &ra_mutex );
+    if (left >= RA_FREE_LOW) return FALSE;
+    ERR( "read ahead: %llu MiB of memory left, the %u MiB here go back\n", left >> 20, ra_used * (RA_BUFFER >> 10) >> 10 );
+    return TRUE;
+#else
+    return FALSE;
+#endif
+}
+
 static void *ra_thread( void *arg )
 {
     struct timespec until;
@@ -6406,6 +6449,7 @@ static void *ra_thread( void *arg )
     pthread_mutex_lock( &ra_mutex );
     for (;;)
     {
+        if (ra_short_of_memory()) ra_end();
         /* the program reads: not now, only what it waits for. (Reading on beside it made a start slower: its order
          * differs from the list's, so what was read ahead was thrown away and read again.) */
         if (ra_wanted == -1 && ra_now() - ra_read_time < RA_QUIET)
@@ -6421,7 +6465,13 @@ static void *ra_thread( void *arg )
         }
         if ((i = ra_pick()) == -1)
         {
-            pthread_cond_wait( &ra_work, &ra_mutex );
+            if (ra_steady && ra_used)  /* (to look at the free memory again) */
+            {
+                clock_gettime( CLOCK_REALTIME, &until );
+                until.tv_sec += RA_LOOK / 1000;
+                pthread_cond_timedwait( &ra_work, &ra_mutex, &until );
+            }
+            else pthread_cond_wait( &ra_work, &ra_mutex );
             continue;
         }
         item = ra_items + i;
@@ -6554,6 +6604,7 @@ static void ra_init(void)
     BOOL valid;
 
     if (mb <= 0 || in_wow64_call()) return;
+    if ((env = getenv( "WINEPS4_READ_AHEAD_STEADY" )) && !strcmp( env, "0" )) ra_steady = FALSE;
     image = &peb->ProcessParameters->ImagePathName;
     for (start = len = image->Length / sizeof(WCHAR); start && image->Buffer[start - 1] != '\\' &&
          image->Buffer[start - 1] != '/'; start--) ;
@@ -6596,10 +6647,7 @@ void read_ahead_give_back(void)
 {
     if (!ra_mapped) return;
     pthread_mutex_lock( &ra_mutex );  /* (held for moments only, never by a thread that is in the GPU driver) */
-    ra_buffers = 0;
-    ra_forget( 0, ra_listed, FALSE );
-    ra_first = ra_listed;
-    pthread_cond_broadcast( &ra_loaded );
+    ra_end();
     pthread_mutex_unlock( &ra_mutex );
 }
 
@@ -6628,12 +6676,13 @@ static void ra_used_up( int i )  /* (ra_mutex held) */
 /* The read of a big file, FALSE: it has to come from the disk */
 static BOOL read_ahead( HANDLE handle, int fd, void *buffer, ULONG length, off_t offset, int *result )
 {
-    int i, j, file, idle = -1, known = -1;
+    int i, j, file, idle = -1, known = -1, done = -1;
     struct ra_item *item;
     struct stat st;
     sigset_t sigset;
     char line[1100], *name = NULL;
     BOOL waited = FALSE;
+    int reach = ra_steady ? RA_BEHIND : RA_NEAR;
 
     if (length < RA_MIN_READ || length > RA_BUFFER) return FALSE;
     if (fstat( fd, &st ) || !S_ISREG( st.st_mode ) || st.st_size < RA_MIN_FILE || offset >= st.st_size) return FALSE;
@@ -6685,6 +6734,7 @@ again:
         if (item->state == RA_READY) i = j;
         else if (item->state == RA_LOADING) { if (i == -1 || ra_items[i].state == RA_LOADING) i = j; }
         else if (item->state == RA_IDLE && (idle == -1 || j >= ra_pos - RA_NEAR)) idle = j;
+        else if (item->state == RA_DONE) done = j;
     }
     if (i == -1 && idle != -1 && ra_buffers)
     {
@@ -6728,14 +6778,15 @@ again:
             ra_hits += *result;
             if (waited) ra_waits += *result;
             ra_used_up( i );
-            if (i > ra_pos + RA_NEAR)
+            if (ra_steady && i > ra_pos + reach && done != -1 && done < i) ;  /* read before */
+            else if (i > ra_pos + reach)
             {
                 /* the program leaves something out this time, or reads something again */
                 if (!ra_ahead || i < ra_ahead_pos) ra_ahead_pos = i;
-                if (++ra_ahead >= 16) ra_pos = ra_ahead_pos;
+                if (++ra_ahead >= (ra_steady ? RA_FAR : 16)) ra_pos = ra_ahead_pos;
             }
             else ra_pos = max( ra_pos, i );
-            if (i <= ra_pos + RA_NEAR) ra_ahead = 0;
+            if (i <= ra_pos + reach) ra_ahead = 0;
             ra_forget( ra_first, ra_pos - RA_NEAR, FALSE );
             pthread_cond_signal( &ra_work );
             if (ra_now() - ra_told_time > 10000)
