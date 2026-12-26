@@ -336,6 +336,10 @@ static NTSTATUS WINAPI call_vulkan_debug_utils_callback(void *args, ULONG size)
     return NtCallbackReturn(&ret, sizeof(ret), STATUS_SUCCESS);
 }
 
+#ifdef WINE_VK_BATCH
+static void batch_init(void);
+#endif
+
 static BOOL WINAPI wine_vk_init(INIT_ONCE *once, void *param, void **context)
 {
     struct init_params params =
@@ -345,6 +349,9 @@ static BOOL WINAPI wine_vk_init(INIT_ONCE *once, void *param, void **context)
         .extensions = &instance_extensions,
     };
 
+#ifdef WINE_VK_BATCH
+    batch_init();
+#endif
     return !__wine_init_unix_call() && !UNIX_CALL(init, &params);
 }
 
@@ -836,88 +843,159 @@ HRESULT WINAPI DllUnregisterServer(void)
     return S_OK;
 }
 
-#if defined(__i386__) && !defined(WINE_UNIX_LIB)
+#if defined(WINE_VK_BATCH)
 
-/* WinePS4 (v01.06): a 32-bit program's Vulkan calls, batched. On the PS4 each Unix call of a 32-bit program
- * sets the FS base twice by system call (about 1.2 us each: the CPU's wrfsbase is off and the kernel has no
- * user LDT), and DXVK makes several Vulkan calls a draw: GTA IV's submit thread spent two thirds of its time
- * crossing. The vkCmd* calls whose Unix thunk reads the program's data as it is (loader_batch.h, made by
- * WinePS4's scripts/gen-vk-batch.py), and template updates, are recorded with copies of the arrays they point
- * to in a buffer of the thread's, and the next other call of the thread first sends the buffer in one Unix
- * call (wine_vk_batch, vulkan.c), which runs them in order. A command buffer is always ended
- * (vkEndCommandBuffer: not batched) on the thread that recorded it, before it is submitted.
+/* WinePS4: a program's Vulkan calls, recorded. The vkCmd* calls whose Unix thunk reads the program's data as it
+ * is (loader_batch.h, made by WinePS4's scripts/gen-vk-batch.py), template updates, and those with one info
+ * structure DXVK uses (record_info below) are written with copies of the arrays they point to, as records of
+ * {code, size}, parameters, arrays; wine_vk_batch (vulkan.c) runs them in order.
  *
- *   WINEPS4_VK_BATCH=0      every call crosses by itself, as before (Settings > Diagnostics)
- *   WINEPS4_VK_BATCH_LOG=1  every 10 s in wine.log: calls batched, batches sent, the calls that sent them */
+ * 1. (v01.06) A 32-bit thread's batch: on the PS4 each Unix call of a 32-bit program sets the FS base twice by
+ *    system call (about 1.2 us each), and DXVK makes several Vulkan calls a draw. The records go to a buffer of the
+ *    thread's, and the next other call of the thread sends it first, in one Unix call.
+ * 2. (v01.58) DXVK's command thread (dxvk-cs), in 32-bit and 64-bit programs: its work for a draw is half DXVK's
+ *    own and half the driver's, one after the other on one core, and it is the thread a game with many draws waits
+ *    for. The records go to a ring that a thread of the Unix side reads: the driver's half runs beside DXVK's. What
+ *    is recorded is waited for only by calls that may need it done (stream_needed): a submission, a reset, a
+ *    destruction. Only the thread DXVK names dxvk-cs gets one: it ends every command buffer it begins
+ *    (vkEndCommandBuffer hands over all of it), and one thread records all. Direct3D 12's and Vulkan's own programs,
+ *    which record on several threads, stay as they are.
+ *
+ * vkEndCommandBuffer then answers VK_SUCCESS; an error of the driver's is given to the next vkQueueSubmit.
+ *
+ *   WINEPS4_VK_BATCH=0      every call crosses by itself, on its thread (Settings > Diagnostics); 2. is off too
+ *   WINEPS4_VK_THREAD=0     without 2.
+ *   WINEPS4_VK_DESCRIPTORS=0  vkGetDescriptorEXT always asks the driver (make_descriptor)
+ *   WINEPS4_VK_BATCH_LOG=1  every 10 s in wine.log: calls recorded, batches sent, the calls that sent or waited */
 
 #define BATCH_SIZE (256 * 1024)
+#define STREAM_RECORD_MAX (64 * 1024)   /* a larger record isn't made: the call runs by itself */
+#define STREAM_WAITS 256                /* so many waits of the recording thread itself, */
+#define STREAM_WAITS_BYTES (512 * 1024) /* before this much is recorded: it records for itself */
+#define STREAM_PAUSE 10000              /* for so many ms */
+#define STREAM_PUBLISH 2048             /* bytes recorded until the other thread may see them */
+#define STREAM_WAKE (16 * 1024)         /* bytes it has to do before it is woken for them */
 
-struct batch
-{
-    char *buf;
-    unsigned int used;   /* bytes recorded */
-    unsigned int start;  /* the record being written */
-};
+#include "loader_batch.h"
 
-static DWORD batch_tls = TLS_OUT_OF_INDEXES;
-static int batch_on = -1;  /* -1: not read yet */
-static int batch_log;
-static LONG batch_calls, batch_sent, batch_direct;
-static LONG batch_causes[unix_count];
+DWORD vk_recorder_tls = TLS_OUT_OF_INDEXES;
+static BOOL batch_on, stream_on, batch_log;
+#ifndef __i386__
+static struct vk_recorder batch_none = { .named = TRUE };  /* a 64-bit thread that records nothing */
+#endif
+
+static unsigned char batch_kinds[unix_count];  /* the call's place in batch_table + 1; 0: not there */
+static unsigned char batch_flags[unix_count];
+#define CALL_COMMAND 1      /* records into a command buffer */
+#define CALL_INDEPENDENT 2  /* neither reads nor changes what recorded calls do */
+#define CALL_DESCRIPTOR 4   /* vkGetDescriptorEXT */
+#define CALL_SETS 8         /* DXVK's own descriptor sets (a driver without descriptor buffers): new ones, which no
+                             * recorded call has used yet. A command thread needs none of these calls in its order */
+
+/* v01.58: a uniform or storage buffer's descriptor (DXVK asks for one for each constant buffer it binds) is made here
+ * when the driver's are known to be its address, its size and a word that is the same for all: no crossing. */
+static VkDevice descriptor_device;  /* the device descriptor_word is for */
+static unsigned int descriptor_word;
+static BOOL descriptors_on;
+static LONG descriptors_made;
+
+static struct { struct vk_stream *stream; HANDLE owner; } streams[4];
+static volatile LONG stream_count;
+static SRWLOCK stream_lock = SRWLOCK_INIT;
+
+static LONG batch_calls, batch_sent, batch_direct, batch_full;
+static LONG batch_causes[unix_count], direct_calls[unix_count];
 static DWORD batch_log_time;
 
-static void batch_init(void)
+static BOOL env_is(const char *name, char what)
 {
     char value[8];
-    DWORD len;
+    DWORD len = GetEnvironmentVariableA(name, value, sizeof(value));
 
-    len = GetEnvironmentVariableA("WINEPS4_VK_BATCH", value, sizeof(value));
-    batch_on = !(len == 1 && value[0] == '0');
-    len = GetEnvironmentVariableA("WINEPS4_VK_BATCH_LOG", value, sizeof(value));
-    batch_log = len == 1 && value[0] == '1';
-    if (batch_on && (batch_tls = TlsAlloc()) == TLS_OUT_OF_INDEXES) batch_on = 0;
-    if (batch_log) MESSAGE("wineps4 vulkan: 32-bit calls %s\n", batch_on ? "batched" : "not batched (WINEPS4_VK_BATCH=0)");
+    return len == 1 && value[0] == what;
 }
 
-static struct batch *batch_get(void)
+/* (once, before the first call: wine_vk_init) */
+static void batch_init(void)
 {
-    struct batch *b = TlsGetValue(batch_tls);
+    static const char *const independent[] = { "vkGet", "vkEnumerate", "vkCreate", "vkBindBufferMemory",
+        "vkBindImageMemory", "vkAllocateMemory", "vkMapMemory", "vkFlushMappedMemoryRanges",
+        "vkInvalidateMappedMemoryRanges", "vkWaitSemaphores", "vkWaitForFences", "vkResetQueryPool",
+        "vkResetFences", "vkResetEvent", "vkSetEvent", "vkAcquireNextImage", "vkQueuePresent" };
+    static const char *const dependent[] = { "vkCreateInstance", "vkCreateDevice", "vkCreateSwapchain" };
+    unsigned int i, k;
 
-    if (b) return b;
-    if (!(b = calloc(1, sizeof(*b))) || !(b->buf = malloc(BATCH_SIZE)))
+    batch_on = !env_is("WINEPS4_VK_BATCH", '0');
+    batch_log = env_is("WINEPS4_VK_BATCH_LOG", '1');
+    if (batch_on && (vk_recorder_tls = TlsAlloc()) == TLS_OUT_OF_INDEXES) batch_on = FALSE;
+    stream_on = batch_on && !env_is("WINEPS4_VK_THREAD", '0');
+
+    for (i = 0; i < ARRAY_SIZE(batch_table); i++) batch_kinds[batch_table[i].code] = i + 1;
+    for (i = 0; i < unix_count; i++)
     {
-        free(b);
-        return NULL;
+        const char *name = unix_call_names[i];
+
+        if (!strncmp(name, "vkCmd", 5)) batch_flags[i] |= CALL_COMMAND;
+        for (k = 0; k < ARRAY_SIZE(independent); k++)
+            if (!strncmp(name, independent[k], strlen(independent[k]))) batch_flags[i] |= CALL_INDEPENDENT;
+        for (k = 0; k < ARRAY_SIZE(dependent); k++)
+            if (!strncmp(name, dependent[k], strlen(dependent[k]))) batch_flags[i] &= ~CALL_INDEPENDENT;
     }
-    TlsSetValue(batch_tls, b);  /* (kept for the thread's life: winevulkan takes no thread detach) */
-    return b;
+    descriptors_on = batch_on && !env_is("WINEPS4_VK_DESCRIPTORS", '0');
+    if (descriptors_on) batch_flags[unix_vkGetDescriptorEXT] |= CALL_DESCRIPTOR;
+    batch_flags[unix_vkAllocateDescriptorSets] |= CALL_SETS;
+    batch_flags[unix_vkUpdateDescriptorSets] |= CALL_SETS;
+    batch_flags[unix_vkUpdateDescriptorSetWithTemplate] |= CALL_SETS;
+    batch_flags[unix_vkUpdateDescriptorSetWithTemplateKHR] |= CALL_SETS;
+    batch_flags[unix_vkBeginCommandBuffer] |= CALL_COMMAND;
+    batch_flags[unix_vkEndCommandBuffer] |= CALL_COMMAND;
+    if (batch_log)
+        MESSAGE("wineps4 vulkan: calls %s, DXVK's command thread's run %s\n", batch_on ? "recorded" : "not recorded (WINEPS4_VK_BATCH=0)",
+                stream_on ? "on a thread beside it" : "on it");
+}
+
+static inline struct vk_recorder *recorder_get(void)
+{
+    if (vk_recorder_tls < ARRAY_SIZE(NtCurrentTeb()->TlsSlots)) return NtCurrentTeb()->TlsSlots[vk_recorder_tls];
+    return TlsGetValue(vk_recorder_tls);
 }
 
 static inline unsigned int batch_align(unsigned int n) { return (n + 7) & ~7u; }
 
-/* the record's copy of the call's parameters (loader_batch.h) */
-static void *batch_params(const void *params, unsigned int size)
+/* (most are a few words long: no call, and loads as wide as the stores were) */
+static inline void copy_data(void *dst, const void *src, unsigned int size)
 {
-    struct batch *b = TlsGetValue(batch_tls);
-    void *p;
+    unsigned int i;
 
-    if (b->used + batch_align(size) > BATCH_SIZE) return NULL;
-    p = b->buf + b->used;
-    memcpy(p, params, size);
-    b->used += batch_align(size);
+    if (size > 128 || (size & 3)) memcpy(dst, src, size);
+    else for (i = 0; i < size; i += 4)
+    {
+        *(UINT32 *)((char *)dst + i) = *(const UINT32 *)((const char *)src + i);
+        __asm__ volatile("");  /* (stay a loop) */
+    }
+}
+
+/* the record's copy of the call's parameters */
+static inline void *record_params(struct vk_recorder *b, const void *params, unsigned int size)
+{
+    char *p = b->pos;
+
+    if ((size_t)(b->limit - p) < batch_align(size)) return NULL;
+    copy_data(p, params, size);
+    b->pos = p + batch_align(size);
     return p;
 }
 
 /* a copy of what *ptr points to, size bytes, in the record; *ptr then points to the copy */
-static BOOL batch_copy(const void **ptr, size_t size)
+static inline BOOL record_copy(struct vk_recorder *b, const void **ptr, size_t size)
 {
-    struct batch *b = TlsGetValue(batch_tls);
+    char *p = b->pos;
 
     if (!*ptr || !size) return TRUE;
-    if (size > BATCH_SIZE || b->used + batch_align(size) > BATCH_SIZE) return FALSE;
-    memcpy(b->buf + b->used, *ptr, size);
-    *ptr = b->buf + b->used;
-    b->used += batch_align(size);
+    if (size > BATCH_SIZE || (size_t)(b->limit - p) < batch_align(size)) return FALSE;
+    copy_data(p, *ptr, size);
+    *ptr = p;
+    b->pos = p + batch_align(size);
     return TRUE;
 }
 
@@ -1022,28 +1100,93 @@ static unsigned int template_data_size(const VkDescriptorUpdateTemplateCreateInf
     return size;
 }
 
-#include "loader_batch.h"
-
-/* 1: recorded; 0: no room; -1: never batched */
-static int batch_record(struct batch *b, unsigned int code, const void *params)
+/* the parameters, whose pointer at offset is to an info structure of size bytes, and that; NULL: no room */
+static void *record_info(struct vk_recorder *b, const void *params, unsigned int params_size, unsigned int offset, unsigned int size)
 {
-    unsigned int *header;
-    int ret;
+    char *p = record_params(b, params, params_size);
 
-    if (b->used + 8 > BATCH_SIZE) return 0;
-    b->start = b->used;
-    b->used += 8;
+    if (!p || !record_copy(b, (const void **)(p + offset), size)) return NULL;
+    return *(void **)(p + offset);
+}
+
+/* what may be chained to a rendering attachment: 0: not that */
+static unsigned int chained_size(const VkBaseInStructure *s)
+{
+    if (s->sType == VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_FLAGS_INFO_KHR) return sizeof(VkRenderingAttachmentFlagsInfoKHR);
+    if (s->sType == VK_STRUCTURE_TYPE_ATTACHMENT_FEEDBACK_LOOP_INFO_EXT) return sizeof(VkAttachmentFeedbackLoopInfoEXT);
+    return 0;
+}
+
+static BOOL attachments_known(const VkRenderingAttachmentInfo *a, unsigned int count)
+{
+    const VkBaseInStructure *s;
+
+    if (a) for (; count; count--, a++)
+        for (s = a->pNext; s; s = s->pNext) if (!chained_size(s)) return FALSE;
+    return TRUE;
+}
+
+static BOOL record_attachments(struct vk_recorder *b, const VkRenderingAttachmentInfo **ptr, unsigned int count)
+{
+    const void **next;
+    unsigned int i;
+
+    if (!record_copy(b, (const void **)ptr, count * sizeof(**ptr))) return FALSE;
+    if (*ptr) for (i = 0; i < count; i++)
+        for (next = (const void **)&(*ptr)[i].pNext; *next; next = (const void **)&((VkBaseInStructure *)*next)->pNext)
+            if (!record_copy(b, next, chained_size(*next))) return FALSE;
+    return TRUE;
+}
+
+/* nothing chained to any of the structures */
+static BOOL plain_array(const void *array, unsigned int count, size_t size)
+{
+    const char *p = array;
+
+    for (; count; count--, p += size) if (((const VkBaseInStructure *)p)->pNext) return FALSE;
+    return TRUE;
+}
+
+static int record_dependency(struct vk_recorder *b, const void *params, unsigned int size, unsigned int offset)
+{
+    VkDependencyInfo *info = *(void *const *)((const char *)params + offset);
+
+    if (!info || info->pNext ||
+        !plain_array(info->pMemoryBarriers, info->memoryBarrierCount, sizeof(*info->pMemoryBarriers)) ||
+        !plain_array(info->pBufferMemoryBarriers, info->bufferMemoryBarrierCount, sizeof(*info->pBufferMemoryBarriers)) ||
+        !plain_array(info->pImageMemoryBarriers, info->imageMemoryBarrierCount, sizeof(*info->pImageMemoryBarriers))) return -1;
+    return (info = record_info(b, params, size, offset, sizeof(*info))) &&
+           record_copy(b, (const void **)&info->pMemoryBarriers, info->memoryBarrierCount * sizeof(*info->pMemoryBarriers)) &&
+           record_copy(b, (const void **)&info->pBufferMemoryBarriers, info->bufferMemoryBarrierCount * sizeof(*info->pBufferMemoryBarriers)) &&
+           record_copy(b, (const void **)&info->pImageMemoryBarriers, info->imageMemoryBarrierCount * sizeof(*info->pImageMemoryBarriers));
+}
+
+/* An info structure with nothing chained and one array of plain structures: DXVK's copies. 1: recorded; 0: no room;
+ * -1: never. (An alias, vkCmdCopyBuffer2KHR, has the same parameters.) */
+#define RECORD_INFO_ARRAY(call, member, count, array) \
+    { \
+        const struct call##_params *in = params; \
+        typeof(*in->member) *info = (void *)in->member; \
+        if (!info || info->pNext || !plain_array(info->array, info->count, sizeof(*info->array))) return -1; \
+        info = record_info(b, params, sizeof(*in), offsetof(struct call##_params, member), sizeof(*info)); \
+        return info && record_copy(b, (const void **)&info->array, info->count * sizeof(*info->array)); \
+    }
+
+static int record_other(struct vk_recorder *b, unsigned int code, const void *params)
+{
     switch (code)
     {
     case unix_vkUpdateDescriptorSetWithTemplate:
+    case unix_vkUpdateDescriptorSetWithTemplateKHR:
     {
         const struct vkUpdateDescriptorSetWithTemplate_params *in = params;
         unsigned int size = template_size(in->descriptorUpdateTemplate);
         struct vkUpdateDescriptorSetWithTemplate_params *p;
 
-        if (!size) { ret = -1; break; }
-        ret = (p = batch_params(params, sizeof(*p))) && batch_copy(&p->pData, size);
-        break;
+        C_ASSERT(sizeof(struct vkUpdateDescriptorSetWithTemplate_params) == sizeof(struct vkUpdateDescriptorSetWithTemplateKHR_params));
+        if (!size) return -1;
+        b->updates = TRUE;
+        return (p = record_params(b, params, sizeof(*p))) && record_copy(b, &p->pData, size);
     }
     case unix_vkCmdPushDescriptorSetWithTemplate:
     case unix_vkCmdPushDescriptorSetWithTemplateKHR:
@@ -1053,74 +1196,191 @@ static int batch_record(struct batch *b, unsigned int code, const void *params)
         struct vkCmdPushDescriptorSetWithTemplate_params *p;
 
         C_ASSERT(sizeof(struct vkCmdPushDescriptorSetWithTemplate_params) == sizeof(struct vkCmdPushDescriptorSetWithTemplateKHR_params));
-        if (!size) { ret = -1; break; }
-        ret = (p = batch_params(params, sizeof(*p))) && batch_copy(&p->pData, size);
-        break;
+        if (!size) return -1;
+        return (p = record_params(b, params, sizeof(*p))) && record_copy(b, &p->pData, size);
     }
     /* v01.07: DXVK's per-draw calls on the PS4's driver (descriptor buffers), each one info structure that
-     * Wine's thunk converts: batched when nothing is chained to it (v01.06's log: 200,000 a 10 s each sent a
-     * batch of its own). The thunk converts the copy when the batch runs. */
+     * Wine's thunk converts in a 32-bit program: recorded when nothing is chained to it. The thunk converts the
+     * copy. */
     case unix_vkCmdSetDescriptorBufferOffsets2EXT:
     {
         const struct vkCmdSetDescriptorBufferOffsets2EXT_params *in = params;
-        struct vkCmdSetDescriptorBufferOffsets2EXT_params *p;
         VkSetDescriptorBufferOffsetsInfoEXT *info;
 
-        if (!in->pSetDescriptorBufferOffsetsInfo || in->pSetDescriptorBufferOffsetsInfo->pNext) { ret = -1; break; }
-        if (!(p = batch_params(params, sizeof(*p))) ||
-            !batch_copy((const void **)&p->pSetDescriptorBufferOffsetsInfo, sizeof(*info))) { ret = 0; break; }
-        info = (VkSetDescriptorBufferOffsetsInfoEXT *)p->pSetDescriptorBufferOffsetsInfo;
-        ret = batch_copy((const void **)&info->pBufferIndices, info->setCount * sizeof(*info->pBufferIndices)) &&
-              batch_copy((const void **)&info->pOffsets, info->setCount * sizeof(*info->pOffsets));
-        break;
+        if (!in->pSetDescriptorBufferOffsetsInfo || in->pSetDescriptorBufferOffsetsInfo->pNext) return -1;
+        return (info = record_info(b, params, sizeof(*in), offsetof(struct vkCmdSetDescriptorBufferOffsets2EXT_params,
+                                   pSetDescriptorBufferOffsetsInfo), sizeof(*info))) &&
+               record_copy(b, (const void **)&info->pBufferIndices, info->setCount * sizeof(*info->pBufferIndices)) &&
+               record_copy(b, (const void **)&info->pOffsets, info->setCount * sizeof(*info->pOffsets));
     }
     case unix_vkCmdPushConstants2:
     case unix_vkCmdPushConstants2KHR:
     {
         const struct vkCmdPushConstants2_params *in = params;
-        struct vkCmdPushConstants2_params *p;
         VkPushConstantsInfo *info;
 
-        C_ASSERT(sizeof(struct vkCmdPushConstants2_params) == sizeof(struct vkCmdPushConstants2KHR_params));
-        if (!in->pPushConstantsInfo || in->pPushConstantsInfo->pNext) { ret = -1; break; }
-        if (!(p = batch_params(params, sizeof(*p))) ||
-            !batch_copy((const void **)&p->pPushConstantsInfo, sizeof(*info))) { ret = 0; break; }
-        info = (VkPushConstantsInfo *)p->pPushConstantsInfo;
-        ret = batch_copy(&info->pValues, info->size);
-        break;
+        if (!in->pPushConstantsInfo || in->pPushConstantsInfo->pNext) return -1;
+        return (info = record_info(b, params, sizeof(*in), offsetof(struct vkCmdPushConstants2_params, pPushConstantsInfo),
+                                   sizeof(*info))) && record_copy(b, &info->pValues, info->size);
+    }
+    case unix_vkCmdBindDescriptorSets2:
+    case unix_vkCmdBindDescriptorSets2KHR:
+    {
+        const struct vkCmdBindDescriptorSets2_params *in = params;
+        VkBindDescriptorSetsInfo *info;
+
+        if (!in->pBindDescriptorSetsInfo || in->pBindDescriptorSetsInfo->pNext) return -1;
+        return (info = record_info(b, params, sizeof(*in), offsetof(struct vkCmdBindDescriptorSets2_params,
+                                   pBindDescriptorSetsInfo), sizeof(*info))) &&
+               record_copy(b, (const void **)&info->pDescriptorSets, info->descriptorSetCount * sizeof(*info->pDescriptorSets)) &&
+               record_copy(b, (const void **)&info->pDynamicOffsets, info->dynamicOffsetCount * sizeof(*info->pDynamicOffsets));
+    }
+    case unix_vkCmdBindDescriptorBuffersEXT:
+    {
+        const struct vkCmdBindDescriptorBuffersEXT_params *in = params;
+        struct vkCmdBindDescriptorBuffersEXT_params *p;
+
+        if (!plain_array(in->pBindingInfos, in->bufferCount, sizeof(*in->pBindingInfos))) return -1;
+        return (p = record_params(b, params, sizeof(*p))) &&
+               record_copy(b, (const void **)&p->pBindingInfos, p->bufferCount * sizeof(*p->pBindingInfos));
+    }
+    case unix_vkCmdSetSampleMaskEXT:
+    {
+        struct vkCmdSetSampleMaskEXT_params *p = record_params(b, params, sizeof(*p));
+
+        return p && record_copy(b, (const void **)&p->pSampleMask, (p->samples + 31) / 32 * sizeof(*p->pSampleMask));
     }
     case unix_vkCmdSetDepthBias2EXT:
     {
         const struct vkCmdSetDepthBias2EXT_params *in = params;
-        struct vkCmdSetDepthBias2EXT_params *p;
+        const VkBaseInStructure *next = in->pDepthBiasInfo ? in->pDepthBiasInfo->pNext : NULL;
+        VkDepthBiasInfoEXT *info;
 
-        if (!in->pDepthBiasInfo || in->pDepthBiasInfo->pNext) { ret = -1; break; }
-        ret = (p = batch_params(params, sizeof(*p))) &&
-              batch_copy((const void **)&p->pDepthBiasInfo, sizeof(*p->pDepthBiasInfo));
-        break;
+        /* (v01.58: with the representation Direct3D 9 needs chained, as DXVK does) */
+        if (!in->pDepthBiasInfo || (next && (next->pNext || next->sType != VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT)))
+            return -1;
+        return (info = record_info(b, params, sizeof(*in), offsetof(struct vkCmdSetDepthBias2EXT_params, pDepthBiasInfo),
+                                   sizeof(*info))) &&
+               record_copy(b, &info->pNext, sizeof(VkDepthBiasRepresentationInfoEXT));
     }
+    /* v01.58: the calls around the draws, which sent GTA IV's batches */
+    case unix_vkCmdPipelineBarrier2:
+    case unix_vkCmdPipelineBarrier2KHR:
+        return record_dependency(b, params, sizeof(struct vkCmdPipelineBarrier2_params),
+                                 offsetof(struct vkCmdPipelineBarrier2_params, pDependencyInfo));
+    case unix_vkCmdSetEvent2:
+    case unix_vkCmdSetEvent2KHR:
+        return record_dependency(b, params, sizeof(struct vkCmdSetEvent2_params),
+                                 offsetof(struct vkCmdSetEvent2_params, pDependencyInfo));
+    case unix_vkCmdBeginRendering:
+    case unix_vkCmdBeginRenderingKHR:
+    {
+        const struct vkCmdBeginRendering_params *in = params;
+        VkRenderingInfo *info = (void *)in->pRenderingInfo;
+
+        if (!info || info->pNext || !attachments_known(info->pColorAttachments, info->colorAttachmentCount) ||
+            !attachments_known(info->pDepthAttachment, 1) || !attachments_known(info->pStencilAttachment, 1)) return -1;
+        return (info = record_info(b, params, sizeof(*in), offsetof(struct vkCmdBeginRendering_params, pRenderingInfo),
+                                   sizeof(*info))) &&
+               record_attachments(b, &info->pColorAttachments, info->colorAttachmentCount) &&
+               record_attachments(b, &info->pDepthAttachment, 1) && record_attachments(b, &info->pStencilAttachment, 1);
+    }
+    case unix_vkCmdCopyBuffer2:
+    case unix_vkCmdCopyBuffer2KHR:
+        RECORD_INFO_ARRAY(vkCmdCopyBuffer2, pCopyBufferInfo, regionCount, pRegions)
+    case unix_vkCmdCopyImage2:
+    case unix_vkCmdCopyImage2KHR:
+        RECORD_INFO_ARRAY(vkCmdCopyImage2, pCopyImageInfo, regionCount, pRegions)
+    case unix_vkCmdCopyBufferToImage2:
+    case unix_vkCmdCopyBufferToImage2KHR:
+        RECORD_INFO_ARRAY(vkCmdCopyBufferToImage2, pCopyBufferToImageInfo, regionCount, pRegions)
+    case unix_vkCmdCopyImageToBuffer2:
+    case unix_vkCmdCopyImageToBuffer2KHR:
+        RECORD_INFO_ARRAY(vkCmdCopyImageToBuffer2, pCopyImageToBufferInfo, regionCount, pRegions)
+    case unix_vkCmdBlitImage2:
+    case unix_vkCmdBlitImage2KHR:
+        RECORD_INFO_ARRAY(vkCmdBlitImage2, pBlitImageInfo, regionCount, pRegions)
+    case unix_vkCmdResolveImage2:
+    case unix_vkCmdResolveImage2KHR:
+        RECORD_INFO_ARRAY(vkCmdResolveImage2, pResolveImageInfo, regionCount, pRegions)
+    case unix_vkBeginCommandBuffer:
+    {
+        const struct vkBeginCommandBuffer_params *in = params;
+
+        if (!b->stream || !in->pBeginInfo || in->pBeginInfo->pNext || in->pBeginInfo->pInheritanceInfo) return -1;
+        return record_info(b, params, sizeof(*in), offsetof(struct vkBeginCommandBuffer_params, pBeginInfo),
+                           sizeof(*in->pBeginInfo)) != NULL;
+    }
+    case unix_vkEndCommandBuffer:
+        if (!b->stream) return -1;
+        return record_params(b, params, sizeof(struct vkEndCommandBuffer_params)) != NULL;
     default:
-        ret = batch_record_generated(code, params);
-        break;
+        return -1;
     }
+}
+
+/* 1: recorded; 0: no room; -1: never recorded */
+static int batch_record(struct vk_recorder *b, unsigned int code, const void *params)
+{
+    const unsigned int kind = batch_kinds[code];
+    unsigned int *header;
+    int ret = 1;
+
+    b->start = b->pos;
+    if (b->limit - b->pos < 8) return 0;
+    b->pos += 8;
+    if (kind)
+    {
+        const struct batch_call *call = &batch_table[kind - 1];
+        char *p = record_params(b, params, call->size);
+        unsigned int i;
+
+        if (!p) ret = 0;
+        else for (i = 0; i < call->arrays; i++)
+        {
+            const struct batch_array *a = &call->array[i];
+            size_t size = a->size;
+
+            if (a->count & BATCH_COUNT64)
+            {
+                UINT64 count = *(const UINT64 *)(p + (a->count & ~BATCH_COUNT64));
+
+                if (count > BATCH_SIZE) { ret = -1; break; }
+                size *= count;
+            }
+            else if (a->count)
+            {
+                unsigned int count = *(const unsigned int *)(p + a->count);
+
+                if (count > BATCH_SIZE) { ret = -1; break; }
+                size *= count;
+            }
+            if (!record_copy(b, (const void **)(p + a->pointer), size)) { ret = 0; break; }
+        }
+    }
+    else ret = record_other(b, code, params);
+
     if (ret != 1)
     {
-        b->used = b->start;  /* (nothing of it kept) */
+        b->pos = b->start;  /* (nothing of it kept) */
         return ret;
     }
-    header = (unsigned int *)(b->buf + b->start);
+    header = (unsigned int *)b->start;
     header[0] = code;
-    header[1] = b->used - b->start;
+    header[1] = b->pos - b->start;
     return 1;
 }
 
 static void batch_log_now(void)
 {
     LONG causes[unix_count];
-    unsigned int i, k, top[6] = {0};
-    char text[512];
+    unsigned int i, k, top[8] = {0}, first = 0, second = 0;
+    char text[768];
     int len;
 
+    for (i = 0; i < unix_count; i++)
+        if (direct_calls[i] > direct_calls[first]) { second = first; first = i; }
+        else if (i != first && direct_calls[i] > direct_calls[second]) second = i;
     memcpy(causes, batch_causes, sizeof(causes));
     memset(batch_causes, 0, sizeof(batch_causes));
     for (k = 0; k < ARRAY_SIZE(top); k++)
@@ -1131,60 +1391,426 @@ static void batch_log_now(void)
         if (top[k] == unix_count) break;
         causes[top[k]] = -causes[top[k]];  /* (taken: negative) */
     }
-    len = snprintf(text, sizeof(text), "wineps4 vulkan: the last 10 s: %ld calls batched, sent in %ld batches; %ld "
-                   "crossed by themselves; batches sent by:", batch_calls, batch_sent, batch_direct);
+    len = snprintf(text, sizeof(text), "wineps4 vulkan: the last 10 s: %ld calls recorded, sent in %ld batches (%ld because full); "
+                   "%ld crossed by themselves (%s %ld, %s %ld), %ld descriptors made; sent or waited for by:", batch_calls, batch_sent,
+                   batch_full, batch_direct, unix_call_names[first], direct_calls[first], unix_call_names[second],
+                   direct_calls[second], descriptors_made);
+    memset(direct_calls, 0, sizeof(direct_calls));
     for (k = 0; k < ARRAY_SIZE(top) && top[k] != unix_count && len < (int)sizeof(text) - 64; k++)
         len += snprintf(text + len, sizeof(text) - len, " %s %ld", unix_call_names[top[k]], -causes[top[k]]);
     MESSAGE("%s\n", text);
-    batch_calls = batch_sent = batch_direct = 0;
+    batch_calls = batch_sent = batch_direct = batch_full = descriptors_made = 0;
 }
 
-static void batch_flush(struct batch *b, unsigned int cause)
+static void batch_note(unsigned int cause)
 {
-    struct { const void *data; unsigned int size; } params;
+    DWORD now = GetTickCount();
 
-    if (!b || !b->used) return;
-    params.data = b->buf;
-    params.size = b->used;
-    WINE_UNIX_CALL(unix_wine_vk_batch, &params);
-    b->used = 0;
-    if (batch_log)
+    if (cause < unix_count) batch_causes[cause]++;
+    else batch_full++;
+    if (now - batch_log_time >= 10000)
     {
-        DWORD now = GetTickCount();
+        if (batch_log_time) batch_log_now();
+        batch_log_time = now;
+    }
+}
 
-        batch_sent++;
-        if (cause < unix_count) batch_causes[cause]++;
-        if (now - batch_log_time >= 10000)
+static void batch_unix(unsigned int op, const void *data, unsigned int size)
+{
+    struct vk_batch_params params = { data, size, op };
+
+    WINE_UNIX_CALL(unix_wine_vk_batch, &params);
+    if (batch_log) batch_sent++;
+}
+
+/* (with the log on every call is counted, in wine_vk_call) */
+static inline void set_quick(struct vk_recorder *b)
+{
+    if (batch_log) b->quick = b->pos;
+    else if (b->stream && (size_t)(b->limit - b->sent) > STREAM_PUBLISH) b->quick = b->sent + STREAM_PUBLISH;
+    else b->quick = b->limit;
+    if (b->quick < b->pos) b->quick = b->pos;
+}
+
+/* what the thread's own batch holds goes to the driver, here */
+static void batch_flush(struct vk_recorder *b, unsigned int cause)
+{
+    if (b->pos == b->buf) return;
+    batch_unix(VK_BATCH_RUN, b->buf, b->pos - b->buf);
+    b->pos = b->buf;
+    b->updates = FALSE;
+    set_quick(b);
+    if (batch_log) batch_note(cause);
+}
+
+/* The other thread may see what is recorded so far. all: it is to do it now; else it is woken for some at a time. */
+static void stream_publish(struct vk_recorder *b, BOOL all)
+{
+    struct vk_stream *s = b->stream;
+    unsigned int ahead;
+
+    if (b->pos != b->sent)
+    {
+        b->head += b->pos - b->sent;
+        b->sent = b->pos;
+        InterlockedExchange((LONG *)&s->published, b->head);  /* (before asleep is read) */
+        set_quick(b);
+    }
+    if (!*(volatile UINT32 *)&s->asleep) return;
+    ahead = b->head - *(volatile UINT32 *)&s->done;
+    if (ahead >= STREAM_WAKE || (all && ahead)) batch_unix(VK_STREAM_WAKE, s, 0);
+}
+
+/* until it has done everything before position */
+static void stream_wait(struct vk_stream *s, unsigned int position, unsigned int cause)
+{
+    if ((int)(*(volatile UINT32 *)&s->done - position) >= 0) return;
+    batch_unix(VK_STREAM_WAIT, s, position);
+    if (batch_log) batch_note(cause);
+}
+
+/* room for STREAM_RECORD_MAX bytes in one piece */
+static void stream_room(struct vk_recorder *b)
+{
+    struct vk_stream *s = b->stream;
+    char *ring = (char *)s + VK_STREAM_HEAD;
+    unsigned int left, need = STREAM_RECORD_MAX, position;
+
+    if (b->pos == ring + VK_STREAM_SIZE)
+    {
+        stream_publish(b, FALSE);
+        b->pos = b->sent = ring;
+    }
+    left = ring + VK_STREAM_SIZE - b->pos;  /* (a multiple of 8) */
+    if (left < need) need += left;
+    position = b->head + (b->pos - b->sent) + need - VK_STREAM_SIZE;
+    if ((int)(*(volatile UINT32 *)&s->done - position) < 0)
+    {
+        stream_publish(b, TRUE);
+        stream_wait(s, b->head - VK_STREAM_SIZE / 2, unix_count);  /* (half of it at once) */
+    }
+    if (left < STREAM_RECORD_MAX)
+    {
+        ((unsigned int *)b->pos)[0] = VK_STREAM_SKIP;
+        ((unsigned int *)b->pos)[1] = left;
+        b->pos += left;
+        stream_publish(b, FALSE);
+        b->pos = b->sent = ring;
+        left = VK_STREAM_SIZE;
+    }
+    need = VK_STREAM_SIZE - (b->head + (b->pos - b->sent) - *(volatile UINT32 *)&s->done);
+    b->limit = b->pos + min(left, need);
+    set_quick(b);
+}
+
+static BOOL is_dxvk_cs(void)
+{
+    struct { THREAD_NAME_INFORMATION info; WCHAR text[32]; } name;
+
+    if (NtQueryInformationThread(GetCurrentThread(), ThreadNameInformation, &name, sizeof(name), NULL)) return FALSE;
+    return name.info.ThreadName.Length == 7 * sizeof(WCHAR) && !wcsncmp(name.info.ThreadName.Buffer, L"dxvk-cs", 7);
+}
+
+/* the thread records to s from here on */
+static void stream_use(struct vk_recorder *b, struct vk_stream *s)
+{
+    free(b->buf);  /* (empty: this is no recorded call) */
+    b->buf = NULL;
+    b->stream = s;
+    b->paused = NULL;
+    b->head = b->waits_head = s->published;
+    b->waits = 0;
+    b->pos = b->sent = b->limit = b->quick = (char *)s + VK_STREAM_HEAD + (b->head & (VK_STREAM_SIZE - 1));
+}
+
+/* DXVK's command thread begins its first command buffer: a stream for it. (Another device's thread has its own; one
+ * whose thread ended is used again.) */
+static void stream_claim(struct vk_recorder *b)
+{
+    struct vk_stream *s;
+    HANDLE thread;
+    unsigned int i;
+
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &thread, SYNCHRONIZE, FALSE, 0)) return;
+    AcquireSRWLockExclusive(&stream_lock);
+    for (i = 0; i < ARRAY_SIZE(streams); i++)
+        if (!streams[i].stream || !WaitForSingleObject(streams[i].owner, 0)) break;
+    if (i < ARRAY_SIZE(streams) && !(s = streams[i].stream) &&
+        (s = VirtualAlloc(NULL, VK_STREAM_HEAD + VK_STREAM_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)))
+    {
+        batch_unix(VK_STREAM_START, s, 0);
+        if (!s->started)
         {
-            if (batch_log_time) batch_log_now();
-            batch_log_time = now;
+            VirtualFree(s, 0, MEM_RELEASE);
+            s = NULL;
         }
     }
+    if (i == ARRAY_SIZE(streams) || !s)
+    {
+        ReleaseSRWLockExclusive(&stream_lock);
+        CloseHandle(thread);
+        return;
+    }
+    if (streams[i].owner) CloseHandle(streams[i].owner);
+    streams[i].stream = s;
+    streams[i].owner = thread;
+    if (stream_count <= i) InterlockedExchange(&stream_count, i + 1);
+    ReleaseSRWLockExclusive(&stream_lock);
+
+    s->error = 0;
+    stream_use(b, s);
+}
+
+/* before a thread's vkBeginCommandBuffer */
+static void recorder_begin(struct vk_recorder *b)
+{
+    if (!b->named)
+    {
+        b->named = TRUE;
+        if (!stream_on || !is_dxvk_cs()) return;
+        batch_flush(b, unix_vkBeginCommandBuffer);
+        stream_claim(b);
+    }
+    else if (b->paused && (int)(GetTickCount() - b->resume) >= 0)
+    {
+        batch_flush(b, unix_vkBeginCommandBuffer);
+        stream_use(b, b->paused);
+    }
+}
+
+/* The recording thread makes a call that has to come after what it recorded: the other thread is to finish. If that
+ * happens after every few calls, two threads are slower than one (each time both sleep and wake): then it does
+ * all itself for a while (a game's loading may be such a time, and the game after it not). */
+static void stream_ordered(struct vk_recorder *b, unsigned int cause)
+{
+    struct vk_stream *s = b->stream;
+
+    static BOOL told;
+
+    stream_publish(b, TRUE);
+    if (*(volatile UINT32 *)&s->done == b->head) return;
+    if (b->head - b->waits_head >= STREAM_WAITS_BYTES)
+    {
+        b->waits = 0;
+        b->waits_head = b->head;
+    }
+    if (++b->waits < STREAM_WAITS) return;
+    stream_wait(s, b->head, cause);
+    if (!told || batch_log)
+        MESSAGE("wineps4 vulkan: DXVK's command thread had to wait %u times in %u KB (now for %s): for %u s it does all itself\n",
+                b->waits, (b->head - b->waits_head) / 1024, unix_call_names[cause], STREAM_PAUSE / 1000);
+    told = TRUE;
+#ifdef __i386__
+    if (!(b->buf = malloc(BATCH_SIZE))) return;  /* (goes on as before) */
+#endif
+    b->stream = NULL;
+    b->paused = s;
+    b->resume = GetTickCount() + STREAM_PAUSE;
+    b->pos = b->buf;
+#ifdef __i386__
+    b->limit = b->buf + BATCH_SIZE;
+    set_quick(b);
+#else
+    b->quick = b->limit = NULL;  /* (nothing is recorded) */
+#endif
+}
+
+/* a thread's first recordable call */
+static struct vk_recorder *batch_make(unsigned int code)
+{
+    struct vk_recorder *b = NULL;
+#ifdef __i386__
+    if (!(b = calloc(1, sizeof(*b)))) return NULL;
+    if (!(b->buf = malloc(BATCH_SIZE)))
+    {
+        free(b);
+        return NULL;
+    }
+    b->pos = b->buf;
+    b->limit = b->buf + BATCH_SIZE;
+    set_quick(b);
+#else
+    if (code != unix_vkBeginCommandBuffer) return NULL;  /* (its name may not be set yet) */
+    if (!stream_on || !is_dxvk_cs() || !(b = calloc(1, sizeof(*b)))) b = &batch_none;  /* (recorder_begin does the rest) */
+#endif
+    TlsSetValue(vk_recorder_tls, b);  /* (kept for the thread's life: winevulkan takes no thread detach) */
+    return b;
+}
+
+/* until what was recorded to the command buffer is done (what isn't published yet can't be waited for: only the
+ * thread that records it could) */
+static inline void command_buffer_wait(VkCommandBuffer buffer, unsigned int cause)
+{
+    struct vk_stream *s = buffer->stream;
+    unsigned int published;
+
+    if (!s) return;
+    published = *(volatile UINT32 *)&s->published;
+    stream_wait(s, (int)(buffer->position - published) > 0 ? published : buffer->position, cause);
+    buffer->stream = NULL;  /* (a buffer no one records to again: positions wrap, and it would look unfinished) */
+}
+
+/* Before a call that may need what was recorded: it is done. A submission and a pool's reset need their own command
+ * buffers only: the command thread is some lists further already. FALSE: the driver found an error in it */
+static BOOL stream_needed(unsigned int code, const void *params)
+{
+    unsigned int i, k;
+    BOOL ret = TRUE;
+
+    switch (code)
+    {
+    case unix_vkQueueSubmit:
+    {
+        const struct vkQueueSubmit_params *p = params;
+
+        for (i = 0; i < p->submitCount; i++) for (k = 0; k < p->pSubmits[i].commandBufferCount; k++)
+            command_buffer_wait(p->pSubmits[i].pCommandBuffers[k], code);
+        break;
+    }
+    case unix_vkQueueSubmit2:
+    case unix_vkQueueSubmit2KHR:
+    {
+        const struct vkQueueSubmit2_params *p = params;
+
+        C_ASSERT(sizeof(struct vkQueueSubmit2_params) == sizeof(struct vkQueueSubmit2KHR_params));
+        for (i = 0; i < p->submitCount; i++) for (k = 0; k < p->pSubmits[i].commandBufferInfoCount; k++)
+            command_buffer_wait(p->pSubmits[i].pCommandBufferInfos[k].commandBuffer, code);
+        break;
+    }
+    case unix_vkResetCommandPool:
+    {
+        const struct vkResetCommandPool_params *p = params;
+        struct vk_command_pool *pool = command_pool_from_handle(p->commandPool);
+        VkCommandBuffer buffer;
+
+        LIST_FOR_EACH_ENTRY(buffer, &pool->command_buffers, struct VkCommandBuffer_T, pool_link)
+            command_buffer_wait(buffer, code);
+        break;
+    }
+    default:
+        for (i = 0; i < stream_count; i++)
+            stream_wait(streams[i].stream, *(volatile UINT32 *)&streams[i].stream->published, code);
+        break;
+    }
+    for (i = 0; i < stream_count; i++) if (streams[i].stream->error) ret = FALSE;
+    return ret;
+}
+
+/* vkGetDescriptorEXT; FALSE: the driver has to */
+static BOOL make_descriptor(const struct vkGetDescriptorEXT_params *params)
+{
+    const VkDescriptorGetInfoEXT *info = params->pDescriptorInfo;
+    const VkDescriptorAddressInfoEXT *buffer;
+    UINT32 *d = params->pDescriptor;
+
+    if (info->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && info->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) return FALSE;
+    if (params->device != descriptor_device)
+    {
+        struct vk_descriptor_word word = { (UINT_PTR)params->device };
+
+        if (descriptor_device) return FALSE;  /* (a second device) */
+        AcquireSRWLockExclusive(&stream_lock);
+        if (!descriptor_device && descriptors_on)
+        {
+            batch_unix(VK_DESCRIPTOR_WORD, &word, 0);
+            if (!(descriptor_word = word.word))  /* (not this driver's) */
+            {
+                descriptors_on = FALSE;
+                batch_flags[unix_vkGetDescriptorEXT] &= ~CALL_DESCRIPTOR;
+            }
+            else InterlockedExchangePointer((void **)&descriptor_device, params->device);
+        }
+        ReleaseSRWLockExclusive(&stream_lock);
+        if (params->device != descriptor_device) return FALSE;
+    }
+    /* (as radv_GetDescriptorEXT: no buffer, or no address: a descriptor of zeroes) */
+    if (params->dataSize != 16 || info->pNext || !(buffer = info->data.pUniformBuffer) || !buffer->address || buffer->pNext)
+        return FALSE;
+    d[0] = buffer->address;
+    d[1] = (buffer->address >> 32) & 0xffff;
+    d[2] = (buffer->range + 3) & ~3u;
+    d[3] = descriptor_word;
+    if (batch_log) descriptors_made++;
+    return TRUE;
+}
+
+static VkResult stream_error(void)
+{
+    unsigned int i;
+
+    for (i = 0; i < stream_count; i++) if (streams[i].stream->error) return streams[i].stream->error;
+    return VK_ERROR_UNKNOWN;
 }
 
 NTSTATUS wine_vk_call(unsigned int code, void *params)
 {
-    struct batch *b = NULL;
     NTSTATUS status;
-    int ret;
 
-    if (batch_on == -1) batch_init();
-    if (batch_on && (b = batch_get()))
+    if (batch_on)
     {
-        if ((ret = batch_record(b, code, params)) == 0)
+        struct vk_recorder *b = recorder_get();
+        unsigned int flags = batch_flags[code];
+
+        if ((flags & CALL_DESCRIPTOR) && make_descriptor(params)) return STATUS_SUCCESS;
+        if (!b) b = batch_make(code);
+        if (b && code == unix_vkBeginCommandBuffer) recorder_begin(b);
+        if (b && b->limit)
         {
-            batch_flush(b, unix_count);  /* (full: sent, and tried once more) */
-            ret = batch_record(b, code, params);
+            int ret;
+
+            if (code == unix_vkBeginCommandBuffer && b->stream)
+            {
+                VkCommandBuffer buffer = ((struct vkBeginCommandBuffer_params *)params)->commandBuffer;
+
+                buffer->stream = b->stream;
+                buffer->position = b->head + (b->pos - b->sent) + VK_STREAM_SIZE;  /* (all of it, until its end) */
+            }
+            if ((flags & CALL_SETS) && b->stream) ret = -1;
+            else if (!(ret = batch_record(b, code, params)))
+            {
+                if (b->stream) stream_room(b);
+                else batch_flush(b, unix_count);
+                ret = batch_record(b, code, params);
+            }
+            if (ret == 1)
+            {
+                if (batch_log) batch_calls++;
+                if (!b->stream) return STATUS_SUCCESS;
+                if (code == unix_vkEndCommandBuffer)
+                {
+                    VkCommandBuffer buffer = ((struct vkEndCommandBuffer_params *)params)->commandBuffer;
+
+                    ((struct vkEndCommandBuffer_params *)params)->result = VK_SUCCESS;
+                    buffer->stream = b->stream;
+                    buffer->position = b->head + (b->pos - b->sent);
+                    stream_publish(b, TRUE);
+                    return STATUS_SUCCESS;
+                }
+                if (code == unix_vkBeginCommandBuffer) ((struct vkBeginCommandBuffer_params *)params)->result = VK_SUCCESS;
+                /* (or no room left for a quick one) */
+                if (b->sent + STREAM_PUBLISH - b->pos < 128) stream_publish(b, FALSE);
+                return STATUS_SUCCESS;
+            }
+            if ((flags & CALL_SETS) && b->stream) flags |= CALL_INDEPENDENT;
+            if (!(flags & CALL_INDEPENDENT) || b->updates)
+            {
+                if (b->stream) stream_ordered(b, code);
+                else batch_flush(b, code);
+            }
         }
-        if (ret == 1)
+        if (batch_log) { batch_direct++; direct_calls[code]++; }
+        /* (another thread's own command buffers are none of the streams') */
+        if (stream_count && !(flags & CALL_INDEPENDENT) && (!(flags & CALL_COMMAND) || (b && b->stream)) &&
+            !stream_needed(code, params))
         {
-            if (batch_log) batch_calls++;
-            return STATUS_SUCCESS;
+            if (code == unix_vkQueueSubmit) { ((struct vkQueueSubmit_params *)params)->result = stream_error(); return STATUS_SUCCESS; }
+            if (code == unix_vkQueueSubmit2) { ((struct vkQueueSubmit2_params *)params)->result = stream_error(); return STATUS_SUCCESS; }
+            if (code == unix_vkQueueSubmit2KHR) { ((struct vkQueueSubmit2KHR_params *)params)->result = stream_error(); return STATUS_SUCCESS; }
         }
-        batch_flush(b, code);
-        if (batch_log) batch_direct++;
     }
 
+    if (code == unix_vkDestroyDevice && ((struct vkDestroyDevice_params *)params)->device == descriptor_device)
+        descriptor_device = NULL;
     if (code == unix_vkDestroyDescriptorUpdateTemplate || code == unix_vkDestroyDescriptorUpdateTemplateKHR)
         template_forget(((struct vkDestroyDescriptorUpdateTemplate_params *)params)->descriptorUpdateTemplate);
     status = WINE_UNIX_CALL(code, params);
@@ -1199,4 +1825,4 @@ NTSTATUS wine_vk_call(unsigned int code, void *params)
     return status;
 }
 
-#endif  /* __i386__ */
+#endif  /* WINE_VK_BATCH */

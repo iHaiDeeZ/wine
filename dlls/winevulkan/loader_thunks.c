@@ -19,6 +19,8 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(vulkan);
 
+VK_WORDS_BEGIN
+
 VkResult WINAPI vkAcquireNextImage2KHR(VkDevice device, const VkAcquireNextImageInfoKHR *pAcquireInfo, uint32_t *pImageIndex)
 {
     struct vkAcquireNextImage2KHR_params params;
@@ -1902,6 +1904,8 @@ void WINAPI vkCmdSetCullModeEXT(VkCommandBuffer commandBuffer, VkCullModeFlags c
     UNIX_CALL(vkCmdSetCullModeEXT, &params);
 }
 
+VK_WORDS_END
+
 void WINAPI vkCmdSetDepthBias(VkCommandBuffer commandBuffer, float depthBiasConstantFactor, float depthBiasClamp, float depthBiasSlopeFactor)
 {
     struct vkCmdSetDepthBias_params params;
@@ -1911,6 +1915,8 @@ void WINAPI vkCmdSetDepthBias(VkCommandBuffer commandBuffer, float depthBiasCons
     params.depthBiasSlopeFactor = depthBiasSlopeFactor;
     UNIX_CALL(vkCmdSetDepthBias, &params);
 }
+
+VK_WORDS_BEGIN
 
 void WINAPI vkCmdSetDepthBias2EXT(VkCommandBuffer commandBuffer, const VkDepthBiasInfoEXT *pDepthBiasInfo)
 {
@@ -1936,6 +1942,8 @@ void WINAPI vkCmdSetDepthBiasEnableEXT(VkCommandBuffer commandBuffer, VkBool32 d
     UNIX_CALL(vkCmdSetDepthBiasEnableEXT, &params);
 }
 
+VK_WORDS_END
+
 void WINAPI vkCmdSetDepthBounds(VkCommandBuffer commandBuffer, float minDepthBounds, float maxDepthBounds)
 {
     struct vkCmdSetDepthBounds_params params;
@@ -1944,6 +1952,8 @@ void WINAPI vkCmdSetDepthBounds(VkCommandBuffer commandBuffer, float minDepthBou
     params.maxDepthBounds = maxDepthBounds;
     UNIX_CALL(vkCmdSetDepthBounds, &params);
 }
+
+VK_WORDS_BEGIN
 
 void WINAPI vkCmdSetDepthBoundsTestEnable(VkCommandBuffer commandBuffer, VkBool32 depthBoundsTestEnable)
 {
@@ -2152,6 +2162,8 @@ void WINAPI vkCmdSetExclusiveScissorNV(VkCommandBuffer commandBuffer, uint32_t f
     UNIX_CALL(vkCmdSetExclusiveScissorNV, &params);
 }
 
+VK_WORDS_END
+
 void WINAPI vkCmdSetExtraPrimitiveOverestimationSizeEXT(VkCommandBuffer commandBuffer, float extraPrimitiveOverestimationSize)
 {
     struct vkCmdSetExtraPrimitiveOverestimationSizeEXT_params params;
@@ -2159,6 +2171,8 @@ void WINAPI vkCmdSetExtraPrimitiveOverestimationSizeEXT(VkCommandBuffer commandB
     params.extraPrimitiveOverestimationSize = extraPrimitiveOverestimationSize;
     UNIX_CALL(vkCmdSetExtraPrimitiveOverestimationSizeEXT, &params);
 }
+
+VK_WORDS_BEGIN
 
 void WINAPI vkCmdSetFragmentShadingRateEnumNV(VkCommandBuffer commandBuffer, VkFragmentShadingRateNV shadingRate, const VkFragmentShadingRateCombinerOpKHR combinerOps[2])
 {
@@ -2237,6 +2251,8 @@ void WINAPI vkCmdSetLineStippleKHR(VkCommandBuffer commandBuffer, uint32_t lineS
     UNIX_CALL(vkCmdSetLineStippleKHR, &params);
 }
 
+VK_WORDS_END
+
 void WINAPI vkCmdSetLineWidth(VkCommandBuffer commandBuffer, float lineWidth)
 {
     struct vkCmdSetLineWidth_params params;
@@ -2244,6 +2260,8 @@ void WINAPI vkCmdSetLineWidth(VkCommandBuffer commandBuffer, float lineWidth)
     params.lineWidth = lineWidth;
     UNIX_CALL(vkCmdSetLineWidth, &params);
 }
+
+VK_WORDS_BEGIN
 
 void WINAPI vkCmdSetLogicOpEXT(VkCommandBuffer commandBuffer, VkLogicOp logicOp)
 {
@@ -6122,6 +6140,8 @@ VkResult WINAPI vkSetDebugUtilsObjectTagEXT(VkDevice device, const VkDebugUtilsO
     return params.result;
 }
 
+VK_WORDS_END
+
 void WINAPI vkSetDeviceMemoryPriorityEXT(VkDevice device, VkDeviceMemory memory, float priority)
 {
     struct vkSetDeviceMemoryPriorityEXT_params params;
@@ -6130,6 +6150,8 @@ void WINAPI vkSetDeviceMemoryPriorityEXT(VkDevice device, VkDeviceMemory memory,
     params.priority = priority;
     UNIX_CALL_CHECKED(vkSetDeviceMemoryPriorityEXT, &params);
 }
+
+VK_WORDS_BEGIN
 
 VkResult WINAPI vkSetEvent(VkDevice device, VkEvent event)
 {
@@ -6433,6 +6455,8 @@ VkResult WINAPI vkWriteMicromapsPropertiesEXT(VkDevice device, uint32_t micromap
     UNIX_CALL_CHECKED(vkWriteMicromapsPropertiesEXT, &params);
     return params.result;
 }
+
+VK_WORDS_END
 
 static const struct vulkan_func vk_device_dispatch_table[] =
 {

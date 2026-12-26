@@ -22,6 +22,8 @@
 #endif
 
 #include "config.h"
+#include <signal.h>
+#include <stdio.h>
 #include <time.h>
 
 #include "vulkan_private.h"
@@ -1026,12 +1028,238 @@ NTSTATUS vk_is_available_device_function32(void *arg)
     return is_available_device_function(UlongToPtr(params->device), UlongToPtr(params->name));
 }
 
-/* WinePS4 (v01.06): a 32-bit thread's batched calls (loader.c's batching): records of {code, size} and the
- * call's parameters, their arrays copied in after them; each is run by its thunk, in order. Only thunks that
- * read the program's data as it is, and return nothing, are ever batched. */
+/* WinePS4 (v01.06): recorded calls (loader.c): records of {code, size} and the call's parameters, their arrays
+ * copied in after them; each is run by its thunk, in order. Only thunks that return nothing are ever recorded, and
+ * vkBeginCommandBuffer and vkEndCommandBuffer.
+ * v01.58: also on a thread of their own, from DXVK's command thread. It has no TEB (as the driver's own threads):
+ * the thunks recorded need none, and nothing here may use Wine's debug channels. */
+#if defined(__PS4_WINE__)
+extern void ps4_thread_name( const char *name );
+#endif
+
+struct stream_thread
+{
+    struct vk_stream *stream;
+    const unixlib_entry_t *funcs;
+    BOOL wow64;
+    pthread_mutex_t lock;
+    pthread_cond_t work, progress;
+};
+
+static void stream_progress(struct stream_thread *t, UINT32 done)
+{
+    struct vk_stream *s = t->stream;
+
+    __atomic_store_n(&s->done, done, __ATOMIC_SEQ_CST);  /* (before waiting is read) */
+    if (!__atomic_load_n(&s->waiting, __ATOMIC_SEQ_CST)) return;
+    if ((INT32)(done - __atomic_load_n(&s->wait_position, __ATOMIC_SEQ_CST)) < 0) return;
+    pthread_mutex_lock(&t->lock);
+    s->wait_position = done + 0x7fffffff;  /* (those still waiting set theirs again) */
+    pthread_cond_broadcast(&t->progress);
+    pthread_mutex_unlock(&t->lock);
+}
+
+static void *stream_thread(void *arg)
+{
+    struct stream_thread *t = arg;
+    struct vk_stream *s = t->stream;
+    const char *ring = (const char *)s + VK_STREAM_HEAD;
+    UINT32 pos = s->done, done = pos;
+
+#if defined(__PS4_WINE__)
+    ps4_thread_name("vk-commands");
+#elif defined(__linux__)
+    pthread_setname_np(pthread_self(), "vk-commands");
+#endif
+    for (;;)
+    {
+        UINT32 end = __atomic_load_n(&s->published, __ATOMIC_ACQUIRE);
+
+        while (pos != end)
+        {
+            const UINT32 *record = (const UINT32 *)(ring + (pos & (VK_STREAM_SIZE - 1)));
+
+            if (record[0] < unix_wine_vk_batch)
+            {
+                t->funcs[record[0]]((void *)(record + 2));
+                if (record[0] == unix_vkEndCommandBuffer)
+                {
+                    const VkResult result = t->wow64 ? *(const VkResult *)(record + 3)
+                                                     : ((const struct vkEndCommandBuffer_params *)(record + 2))->result;
+                    if (result && !s->error)
+                    {
+                        fprintf(stderr, "wineps4 vulkan: vkEndCommandBuffer failed: %d\n", result);
+                        s->error = result;
+                    }
+                }
+            }
+            pos += record[1];
+            if (pos - done >= 4096) stream_progress(t, done = pos);
+        }
+        if (pos != done) stream_progress(t, done = pos);
+        if (__atomic_load_n(&s->published, __ATOMIC_SEQ_CST) != pos) continue;
+
+        pthread_mutex_lock(&t->lock);
+        __atomic_store_n(&s->asleep, 1, __ATOMIC_SEQ_CST);  /* (before published is read) */
+        if (__atomic_load_n(&s->published, __ATOMIC_SEQ_CST) != pos) s->asleep = 0;
+        while (s->asleep) pthread_cond_wait(&t->work, &t->lock);
+        pthread_mutex_unlock(&t->lock);
+    }
+    return NULL;
+}
+
+static void stream_start(struct vk_stream *s, BOOL wow64, const unixlib_entry_t *funcs)
+{
+    struct stream_thread *t;
+    pthread_attr_t attr;
+    sigset_t all, old;
+    pthread_t id;
+    int error;
+
+    if (TRACE_ON(vulkan)) return;  /* (the thunks' traces need a TEB) */
+    if (!(t = calloc(1, sizeof(*t)))) return;
+    t->stream = s;
+    t->wow64 = wow64;
+    t->funcs = funcs;
+    pthread_mutex_init(&t->lock, NULL);
+    pthread_cond_init(&t->work, NULL);
+    pthread_cond_init(&t->progress, NULL);
+    s->thread = (UINT_PTR)t;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 0x100000);  /* (the Unix stack a Wine thread has: ntdll's kernel_stack_size) */
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    /* (signals for the process are for Wine's threads) */
+    sigfillset(&all);
+    sigdelset(&all, SIGSEGV);
+    sigdelset(&all, SIGBUS);
+    sigdelset(&all, SIGILL);
+    sigdelset(&all, SIGFPE);
+    sigdelset(&all, SIGTRAP);
+    sigdelset(&all, SIGABRT);
+    pthread_sigmask(SIG_BLOCK, &all, &old);
+    error = pthread_create(&id, &attr, stream_thread, t);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    pthread_attr_destroy(&attr);
+    if (error)
+    {
+        fprintf(stderr, "wineps4 vulkan: no thread for DXVK's commands: %d\n", error);
+        free(t);
+        return;
+    }
+    s->started = 1;
+}
+
+static void stream_wake(struct vk_stream *s)
+{
+    struct stream_thread *t = (void *)(UINT_PTR)s->thread;
+
+    pthread_mutex_lock(&t->lock);
+    if (s->asleep)
+    {
+        s->asleep = 0;
+        pthread_cond_signal(&t->work);
+    }
+    pthread_mutex_unlock(&t->lock);
+}
+
+static void stream_wait(struct vk_stream *s, UINT32 position)
+{
+    struct stream_thread *t = (void *)(UINT_PTR)s->thread;
+
+    pthread_mutex_lock(&t->lock);
+    if (s->asleep && s->published != s->done)
+    {
+        s->asleep = 0;
+        pthread_cond_signal(&t->work);
+    }
+    for (;;)
+    {
+        if (!s->waiting || (INT32)(position - s->wait_position) < 0)
+            __atomic_store_n(&s->wait_position, position, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&s->waiting, 1, __ATOMIC_SEQ_CST);  /* (before done is read) */
+        if ((INT32)(__atomic_load_n(&s->done, __ATOMIC_SEQ_CST) - position) >= 0) break;
+        pthread_cond_wait(&t->progress, &t->lock);
+        __atomic_sub_fetch(&s->waiting, 1, __ATOMIC_SEQ_CST);
+    }
+    __atomic_sub_fetch(&s->waiting, 1, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&t->lock);
+}
+
+/* AMD's buffer descriptor: the address, the size, and a word the same for all uniform and storage buffers? */
+static void descriptor_word(struct vk_descriptor_word *out)
+{
+    static const UINT64 addresses[] = { 0x1000, 0x200903800ull, 0x89abcdef10ull, 0x7ffffffff000ull };
+    static const UINT32 sizes[] = { 16, 61, 256, 65536, 0x7ffffff3 };
+    static const VkDescriptorType types[] = { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER };
+    struct vulkan_device *device = vulkan_device_from_handle((VkDevice)(UINT_PTR)out->device);
+    struct vulkan_physical_device *physical_device = device->physical_device;
+    VkPhysicalDeviceProperties properties;
+    unsigned int i, k, t;
+    UINT32 word = 0;
+
+    out->word = 0;
+    physical_device->instance->p_vkGetPhysicalDeviceProperties(physical_device->host.physical_device, &properties);
+    if (properties.vendorID != 0x1002 || !device->p_vkGetDescriptorEXT) return;
+    for (t = 0; t < ARRAY_SIZE(types); t++) for (i = 0; i < ARRAY_SIZE(addresses); i++) for (k = 0; k < ARRAY_SIZE(sizes); k++)
+    {
+        VkDescriptorAddressInfoEXT buffer = { VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT };
+        VkDescriptorGetInfoEXT info = { VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT };
+        UINT32 d[8] = { 0, 0, 0, 0, 0x5a5a5a5a };
+
+        buffer.address = addresses[i];
+        buffer.range = sizes[k];
+        info.type = types[t];
+        info.data.pUniformBuffer = &buffer;
+        device->p_vkGetDescriptorEXT(device->host.device, &info, 16, d);
+        if (d[0] != (UINT32)addresses[i] || d[1] != ((addresses[i] >> 32) & 0xffff) || d[2] != ((sizes[k] + 3) & ~3u) ||
+            !d[3] || (word && d[3] != word) || d[4] != 0x5a5a5a5a) return;
+        word = d[3];
+    }
+    out->word = word;
+}
+
+static NTSTATUS vk_batch(const char *p, UINT32 size, UINT32 op, BOOL wow64, const unixlib_entry_t *funcs)
+{
+    const char *end = p + size;
+
+    switch (op)
+    {
+    case VK_BATCH_RUN:
+        while (p + 8 <= end)
+        {
+            const UINT32 *header = (const UINT32 *)p;
+
+            if (header[0] >= unix_wine_vk_batch || header[1] < 8 || header[1] > (UINT32)(end - p))
+            {
+                ERR("a broken batch record (code %u, size %u)\n", header[0], header[1]);
+                return STATUS_INVALID_PARAMETER;
+            }
+            funcs[header[0]]((void *)(p + 8));
+            p += header[1];
+        }
+        return STATUS_SUCCESS;
+    case VK_STREAM_START:
+        stream_start((struct vk_stream *)p, wow64, funcs);
+        return STATUS_SUCCESS;
+    case VK_STREAM_WAKE:
+        stream_wake((struct vk_stream *)p);
+        return STATUS_SUCCESS;
+    case VK_STREAM_WAIT:
+        stream_wait((struct vk_stream *)p, size);
+        return STATUS_SUCCESS;
+    case VK_DESCRIPTOR_WORD:
+        descriptor_word((struct vk_descriptor_word *)p);
+        return STATUS_SUCCESS;
+    }
+    return STATUS_INVALID_PARAMETER;
+}
+
 NTSTATUS wine_vk_batch(void *args)
 {
-    return STATUS_NOT_SUPPORTED;  /* (64-bit programs' calls aren't batched) */
+    extern const unixlib_entry_t __wine_unix_call_funcs[];
+    const struct vk_batch_params *params = args;
+
+    return vk_batch(params->data, params->size, params->op, FALSE, __wine_unix_call_funcs);
 }
 
 #ifdef _WIN64
@@ -1042,21 +1270,9 @@ NTSTATUS wow64_wine_vk_batch(void *args)
     {
         PTR32 data;
         UINT32 size;
+        UINT32 op;
     } *params = args;
-    const char *p = UlongToPtr(params->data), *end = p + params->size;
 
-    while (p + 8 <= end)
-    {
-        const UINT32 *header = (const UINT32 *)p;
-
-        if (header[0] >= unix_wine_vk_batch || header[1] < 8 || header[1] > (UINT32)(end - p))
-        {
-            ERR("a broken batch record (code %u, size %u)\n", header[0], header[1]);
-            return STATUS_INVALID_PARAMETER;
-        }
-        __wine_unix_call_wow64_funcs[header[0]]((void *)(p + 8));
-        p += header[1];
-    }
-    return STATUS_SUCCESS;
+    return vk_batch(UlongToPtr(params->data), params->size, params->op, TRUE, __wine_unix_call_wow64_funcs);
 }
 #endif

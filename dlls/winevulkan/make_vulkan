@@ -2615,13 +2615,21 @@ class VkGenerator(object):
 
         f.write("WINE_DEFAULT_DEBUG_CHANNEL(vulkan);\n\n")
 
+        in_words = False
         for vk_func in self.registry.funcs.values():
             if not vk_func.needs_exposing():
                 continue
             if vk_func.name in MANUAL_LOADER_THUNKS | MANUAL_LOADER_FUNCTIONS:
                 continue
 
+            # (WinePS4, vulkan_loader.h: 32-bit thunks are built without SSE, but not those that move floats)
+            words = not any(p.type == "float" and not p.is_pointer() and not p.is_static_array() for p in vk_func.params)
+            if words != in_words:
+                f.write("VK_WORDS_BEGIN\n\n" if words else "VK_WORDS_END\n\n")
+                in_words = words
             f.write(vk_func.loader_thunk())
+        if in_words:
+            f.write("VK_WORDS_END\n\n")
 
         f.write("static const struct vulkan_func vk_device_dispatch_table[] =\n{\n")
         for vk_func in self.registry.device_funcs:
