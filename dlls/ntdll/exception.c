@@ -317,7 +317,23 @@ EXCEPTION_DISPOSITION WINAPI user_callback_handler( EXCEPTION_RECORD *record, vo
 {
     if (!(record->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)))
     {
-        ERR( "ignoring exception %lx\n", record->ExceptionCode );
+        /* WinePS4: where it was, for the first ones, then every 1000th: a program whose windows' procedures all fail
+         * wrote nothing but this line, 1700 times */
+        static LONG count;
+        const LONG nr = InterlockedIncrement( &count );
+
+        if (nr <= 16 || !(nr % 1000))
+        {
+            LDR_DATA_TABLE_ENTRY *mod;
+            const BOOL known = !LdrFindEntryForAddress( record->ExceptionAddress, &mod );
+            const BOOL fault = record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2;
+
+            ERR( "ignoring exception %lx (number %ld) at %p, %s+%#Ix, access %Id of %p\n", record->ExceptionCode, nr,
+                 record->ExceptionAddress, known ? debugstr_w( mod->BaseDllName.Buffer ) : "no module",
+                 known ? (char *)record->ExceptionAddress - (char *)mod->DllBase : 0,
+                 fault ? record->ExceptionInformation[0] : (ULONG_PTR)-1,
+                 fault ? (void *)record->ExceptionInformation[1] : NULL );
+        }
         RtlUnwind( frame, KiUserCallbackDispatcherReturn, record, ULongToPtr(record->ExceptionCode) );
     }
     return ExceptionContinueSearch;
