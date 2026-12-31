@@ -1192,6 +1192,15 @@ static int check_wait( struct thread *thread )
     return -1;
 }
 
+/* WinePS4 (v01.65): the end of a thread whose pipe is closed (its process is gone), from the main loop */
+static void kill_dead_thread( void *arg )
+{
+    struct thread *thread = arg;
+
+    kill_thread( thread, 0 );  /* normal death */
+    release_object( thread );
+}
+
 /* send the wakeup signal to a thread */
 static int send_thread_wakeup( struct thread *thread, client_ptr_t cookie, int signaled )
 {
@@ -1218,7 +1227,12 @@ static int send_thread_wakeup( struct thread *thread, client_ptr_t cookie, int s
     if (ret >= 0)
         fatal_protocol_error( thread, "partial wakeup write %d\n", ret );
     else if (errno == EPIPE)
-        kill_thread( thread, 0 );  /* normal death */
+    {
+        /* WinePS4 (v01.65): not here. Its end closes its process's handles, and whoever wakes it is walking a wait queue,
+         * a pipe's reads or a job's processes that this frees: wineserver, and with it the app, crashed. */
+        if (thread->state != TERMINATED && !add_timeout_user( 0, kill_dead_thread, grab_object( thread )))
+            release_object( thread );
+    }
     else
         fatal_protocol_error( thread, "write: %s\n", strerror( errno ));
     return -1;

@@ -125,6 +125,7 @@ struct ntdll_thread_data
     void                     *jmp_buf;       /* setjmp buffer for exception handling */
 #ifdef __PS4_WINE__
     int                       ps4_base;      /* (v01.58) the priority the thread gave itself (thread.c); 0: none */
+    int                       ps4_awaited;   /* (v01.65) others wait for its work: never below the program's priority */
 #endif
 };
 

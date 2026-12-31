@@ -39,6 +39,42 @@ enum object_type
 
 DECLARE_CRITICAL_SECTION(sync_cs);
 
+/* WinePS4 (v01.65): the events behind waited-on KEVENTs, kept for the next ones. Each report of a controller made and closed
+ * three (hidclass, the request's own), 43% of all of wineserver's requests in GTA IV while a stick moved, and wineserver's
+ * thread goes before a game's. SetEvent and ResetEvent need no request. (WINEPS4_KEVENT_POOL=0: made anew each time) */
+static HANDLE event_pool[2][16];  /* (sync_cs) [manual reset] */
+static unsigned int event_pool_count[2];
+
+static BOOL event_pool_on(void)
+{
+    static int on = -1;
+    if (on == -1)
+    {
+        WCHAR value[4];
+        on = !(GetEnvironmentVariableW( L"WINEPS4_KEVENT_POOL", value, ARRAY_SIZE(value) ) == 1 && value[0] == '0');
+    }
+    return on;
+}
+
+static HANDLE get_sync_event( BOOL manual, LONG state )
+{
+    if (event_pool_count[manual])
+    {
+        HANDLE event = event_pool[manual][--event_pool_count[manual]];
+        if (state) SetEvent( event );
+        return event;
+    }
+    return CreateEventW( NULL, manual, state, NULL );
+}
+
+static void put_sync_event( BOOL manual, HANDLE event )
+{
+    if (event && event_pool_count[manual] < ARRAY_SIZE(event_pool[manual]) && event_pool_on() && ResetEvent( event ))
+        event_pool[manual][event_pool_count[manual]++] = event;
+    else
+        CloseHandle( event );
+}
+
 /***********************************************************************
  *           KeWaitForMultipleObjects   (NTOSKRNL.EXE.@)
  */
@@ -72,12 +108,16 @@ NTSTATUS WINAPI KeWaitForMultipleObjects(ULONG count, void *pobjs[],
         {
             switch (objs[i]->Type)
             {
-            case TYPE_MANUAL_TIMER:
             case TYPE_MANUAL_EVENT:
+                objs[i]->WaitListHead.Blink = get_sync_event( TRUE, objs[i]->SignalState );
+                break;
+            case TYPE_AUTO_EVENT:
+                objs[i]->WaitListHead.Blink = get_sync_event( FALSE, objs[i]->SignalState );
+                break;
+            case TYPE_MANUAL_TIMER:
                 objs[i]->WaitListHead.Blink = CreateEventW( NULL, TRUE, objs[i]->SignalState, NULL );
                 break;
             case TYPE_AUTO_TIMER:
-            case TYPE_AUTO_EVENT:
                 objs[i]->WaitListHead.Blink = CreateEventW( NULL, FALSE, objs[i]->SignalState, NULL );
                 break;
             case TYPE_MUTEX:
@@ -125,10 +165,13 @@ NTSTATUS WINAPI KeWaitForMultipleObjects(ULONG count, void *pobjs[],
         {
             switch (objs[i]->Type)
             {
-            case TYPE_AUTO_TIMER:
-            case TYPE_MANUAL_TIMER:
             case TYPE_MANUAL_EVENT:
             case TYPE_AUTO_EVENT:
+                put_sync_event( objs[i]->Type == TYPE_MANUAL_EVENT, objs[i]->WaitListHead.Blink );
+                objs[i]->WaitListHead.Blink = NULL;
+                break;
+            case TYPE_AUTO_TIMER:
+            case TYPE_MANUAL_TIMER:
             case TYPE_SEMAPHORE:
                 CloseHandle(objs[i]->WaitListHead.Blink);
                 objs[i]->WaitListHead.Blink = NULL;

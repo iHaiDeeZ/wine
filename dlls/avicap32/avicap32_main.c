@@ -124,7 +124,8 @@ BOOL VFWAPI capGetDriverDescriptionW(WORD index, WCHAR *name, int name_len, WCHA
     struct get_device_desc_params params;
 
     params.index = index;
-    if (WINE_UNIX_CALL(unix_get_device_desc, &params)) return FALSE;
+    /* (WinePS4: no Unix library for it: each call through no handle was a fault, ten a listing) */
+    if (!__wine_unixlib_handle || WINE_UNIX_CALL(unix_get_device_desc, &params)) return FALSE;
 
     TRACE("Found device name %s, version %s.\n", debugstr_w(params.name), debugstr_w(params.version));
     lstrcpynW(name, params.name, name_len);

@@ -1135,6 +1135,11 @@ extern void ps4_guard_own_priority( int tid, int priority );  /* (ps4-kit's star
 static TEB *ps4_main_teb;  /* the process's first thread (NULL: WINEPS4_MAIN_FIRST isn't on, or it has ended) */
 static pthread_t ps4_main_pthread;  /* (its ntdll_thread_data has none: nobody joins it) */
 static int ps4_main_prio = 695;     /* the one it was last given */
+/* (v01.65) The first thread whether or not it goes before the others: its pthread is nowhere else, so its own
+ * SetThreadPriority did nothing in a 32-bit program. A game that raised its main thread and its workers got the workers
+ * raised, and the main thread behind them. (WINEPS4_FIRST_PRIORITY=0: as before) */
+static TEB *ps4_first_teb;
+static pthread_t ps4_first_pthread;
 
 static int ps4_priority_for( const TEB *teb, int base )
 {
@@ -1153,7 +1158,7 @@ static int ps4_priority_for( const TEB *teb, int base )
         const char *env = getenv( "WINEPS4_LOW_PRIORITY" );
         low_is_normal = env && !strcmp( env, "normal" );
     }
-    if (low_is_normal && prio > program) prio = program;
+    if ((low_is_normal || ((const struct ntdll_thread_data *)&teb->GdiTebBatch)->ps4_awaited) && prio > program) prio = program;
     return prio;
 }
 
@@ -1197,7 +1202,7 @@ void ps4_forget_handle( HANDLE handle )
 static void ps4_set_priority( TEB *teb, int base )
 {
     const struct ntdll_thread_data *data = (const struct ntdll_thread_data *)&teb->GdiTebBatch;
-    const pthread_t thread = teb == ps4_main_teb ? ps4_main_pthread : data->pthread_id;
+    const pthread_t thread = teb == ps4_main_teb ? ps4_main_pthread : teb == ps4_first_teb ? ps4_first_pthread : data->pthread_id;
     const int prio = ps4_priority_for( teb, base );
 
     if (!thread) return;  /* (not started yet: start_thread sets it) */
@@ -1314,8 +1319,14 @@ static BOOL ps4_main_first_by_itself(void)
 
 void ps4_main_thread_first(void)
 {
-    const char *env = getenv( "WINEPS4_MAIN_FIRST" );
+    const char *env = getenv( "WINEPS4_FIRST_PRIORITY" );
 
+    if (!env || strcmp( env, "0" ))
+    {
+        ps4_first_pthread = pthread_self();
+        ps4_first_teb = NtCurrentTeb();
+    }
+    env = getenv( "WINEPS4_MAIN_FIRST" );
     if (env && *env ? strcmp( env, "1" ) != 0 : !ps4_main_first_by_itself()) return;
     ps4_main_pthread = pthread_self();
     ps4_main_teb = NtCurrentTeb();
@@ -1343,7 +1354,9 @@ static void start_thread( TEB *teb )
     server_init_thread( thread_data->start, &suspend );
 #ifdef __PS4_WINE__
     if (teb == ps4_main_teb) ps4_main_teb = NULL;  /* (the first thread has ended, this one has its place in memory) */
+    if (teb == ps4_first_teb) ps4_first_teb = NULL;
     thread_data->ps4_base = 0;
+    thread_data->ps4_awaited = 0;
     ps4_windows_priority( GetCurrentThread(), TRUE, FALSE );
 #endif
     signal_start_thread( thread_data->start, thread_data->param, suspend, teb );
@@ -2854,6 +2867,24 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
         SERVER_END_REQ;
 
         set_native_thread_name( handle, &info->ThreadName );
+#ifdef __PS4_WINE__
+        /* (v01.65) DXVK's workers for the shaders the game has just bound run at Windows' lowest priority like those that
+         * prepare shaders for later, and its command thread waits for them: with the cores full it stood until the
+         * starvation guard saw it, 250 ms and more. (WINEPS4_SHADER_FIRST=0: as before) */
+        {
+            static const WCHAR awaited[] = {'d','x','v','k','-','s','h','a','d','e','r','-','h'};
+            const char *env;
+
+            if (info->ThreadName.Length == sizeof(awaited) && !memcmp( info->ThreadName.Buffer, awaited, sizeof(awaited) ) &&
+                (handle == GetCurrentThread() || HandleToULong( tbi.ClientId.UniqueThread ) == GetCurrentThreadId()) &&
+                (!(env = getenv( "WINEPS4_SHADER_FIRST" )) || strcmp( env, "0" )))
+            {
+                ntdll_get_thread_data()->ps4_awaited = 1;  /* (DXVK sets the priority from another thread, before or after) */
+                if (!NtQueryInformationThread( handle, ThreadBasicInformation, &tbi, sizeof(tbi), NULL ))
+                    ps4_set_priority( NtCurrentTeb(), tbi.BasePriority );
+            }
+        }
+#endif
 
         return status;
     }

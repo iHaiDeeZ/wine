@@ -362,7 +362,12 @@ DWORD CALLBACK hid_device_thread(void *args)
             }
         }
 
-        status = KeWaitForSingleObject( &fdo->halt_event, Executive, KernelMode, FALSE, &delay );
+        /* WinePS4 (v01.65): no wait of no time after each report of a device that isn't polled: it cost an event made and
+         * closed, three of the nine requests to wineserver a report took */
+        if (fdo->poll_interval)
+            status = KeWaitForSingleObject( &fdo->halt_event, Executive, KernelMode, FALSE, &delay );
+        else
+            status = KeReadStateEvent( &fdo->halt_event ) ? STATUS_SUCCESS : STATUS_TIMEOUT;
     } while (status == STATUS_TIMEOUT);
 
     if (status) WARN( "device thread exiting with status %#lx\n", status );

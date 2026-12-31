@@ -747,13 +747,14 @@ static void ps4_sc_count( UINT id )
 #ifndef __PS4__
 #include <sys/syscall.h>
 #endif
-#define PS4_CROSSING_KINDS 128  /* (a power of two; what doesn't fit isn't counted by kind) */
+#define PS4_CROSSING_KINDS 512  /* (a power of two; v01.65: 128 before, and a game's main thread has more kinds than that) */
 #define PS4_CROSSING_SLOTS 256
 struct ps4_crossings
 {
     LONG      tid;    /* 0: free */
     int       alive;  /* (the report's) */
     int       depth;
+    UINT      missed, missed_seen;  /* (v01.65) those that found no place */
     struct { ULONG64 key, start; } open[8];  /* the crossings under way: a window's procedure crosses again */
     struct { ULONG64 key, ticks, ticks_seen; UINT count, count_seen; } kinds[PS4_CROSSING_KINDS];
 };
@@ -803,6 +804,7 @@ static struct ps4_crossings *ps4_new_crossings( struct ntdll_thread_data *thread
             c = ps4_crossing_slots[i];
             c->depth = 0;
             memset( c->kinds, 0, sizeof(c->kinds) );
+            c->missed = c->missed_seen = 0;
             c->alive = 2;
             InterlockedExchange( &c->tid, tid );
             break;
@@ -823,9 +825,9 @@ static inline struct ps4_crossings *ps4_own_crossings(void)
 
 static void ps4_crossing_add( struct ps4_crossings *c, ULONG64 key, ULONG64 ticks )
 {
-    UINT i, h = (UINT)(key ^ key >> 12) * 0x9e3779b1u >> 25;
+    UINT i, h = (UINT)(key ^ key >> 12) * 0x9e3779b1u >> 23;
 
-    C_ASSERT( PS4_CROSSING_KINDS == 1 << (32 - 25) );
+    C_ASSERT( PS4_CROSSING_KINDS == 1 << (32 - 23) );
     key++;  /* (0: a free place; the first syscall's id is 0) */
     for (i = 0; i < 16; i++, h = (h + 1) % PS4_CROSSING_KINDS)
     {
@@ -838,6 +840,7 @@ static void ps4_crossing_add( struct ps4_crossings *c, ULONG64 key, ULONG64 tick
         c->kinds[h].count++;
         return;
     }
+    c->missed++;
 }
 
 static void ps4_crossing_begin( ULONG64 key )
@@ -903,6 +906,12 @@ UINT ps4_report_crossings( int tid, void (*each)( void *arg, unsigned long long 
             c->kinds[k].count_seen = all;
             c->kinds[k].ticks_seen = ticks;
             total += count;
+        }
+        if ((k = c->missed - c->missed_seen))
+        {
+            if (each) each( arg, ~0ull, "(not counted by kind)", k, 0 );
+            c->missed_seen += k;
+            total += k;
         }
         break;
     }

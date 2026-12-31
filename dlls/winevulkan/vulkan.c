@@ -1035,6 +1035,8 @@ NTSTATUS vk_is_available_device_function32(void *arg)
  * the thunks recorded need none, and nothing here may use Wine's debug channels. */
 #if defined(__PS4_WINE__)
 extern void ps4_thread_name( const char *name );
+extern int ps4_new_thread_priority;  /* (ps4-kit: what this process gives its threads) */
+extern void ps4_kit_set_thread_priority( int priority );
 extern void ps4_thread_register( void );  /* (port/ps4_wine_port.c: the hang report's thread stacks) */
 #endif
 
@@ -1070,6 +1072,9 @@ static void *stream_thread(void *arg)
 #if defined(__PS4_WINE__)
     ps4_thread_register();
     ps4_thread_name("vk-commands");
+    /* (v01.65) one of Windows' steps before the game's threads: DXVK's wait for it, and it sleeps when it has nothing to do
+     * (RADV's own submission thread is at 650 for the same reason). Of the process's own: a web helper's stay below games */
+    if (ps4_new_thread_priority > 0) ps4_kit_set_thread_priority(ps4_new_thread_priority - 10);
 #elif defined(__linux__)
     pthread_setname_np(pthread_self(), "vk-commands");
 #endif

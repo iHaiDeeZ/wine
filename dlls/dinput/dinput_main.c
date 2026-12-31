@@ -366,6 +366,18 @@ static void unregister_di_em_win_class(void)
         WARN( "Unable to unregister message window class\n" );
 }
 
+/* WinePS4: WINEPS4_DINPUT_POLL=1: as Wine does it, for a driver whose events have to be fetched */
+static BOOL dinput_polls(void)
+{
+    static int polls = -1;
+    if (polls == -1)
+    {
+        WCHAR value[4];
+        polls = GetEnvironmentVariableW( L"WINEPS4_DINPUT_POLL", value, ARRAY_SIZE(value) ) == 1 && value[0] == '1';
+    }
+    return polls;
+}
+
 static DWORD WINAPI dinput_thread_proc( void *params )
 {
     struct input_thread_state state = {.running = TRUE};
@@ -388,6 +400,10 @@ static DWORD WINAPI dinput_thread_proc( void *params )
 
     while (state.running && (ret = MsgWaitForMultipleObjectsEx( state.events_count, state.events, INFINITE, QS_ALLINPUT, 0 )) <= state.events_count)
     {
+        /* WinePS4 (v01.65): messages are looked for when one came, not after each of a controller's reports too: that was two
+         * requests to wineserver a report (its queue's masks, there and back). One that comes with a report ends the next wait. */
+        const BOOL messages = ret == state.events_count || dinput_polls();
+
         if (ret < state.events_count)
         {
             if ((device = state.devices[ret]) && FAILED( device->vtbl->read( &device->IDirectInputDevice8W_iface ) ))
@@ -403,7 +419,7 @@ static DWORD WINAPI dinput_thread_proc( void *params )
             }
         }
 
-        while (PeekMessageW( &msg, 0, 0, 0, PM_REMOVE ))
+        while (messages && PeekMessageW( &msg, 0, 0, 0, PM_REMOVE ))
         {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -511,8 +527,12 @@ void check_dinput_events(void)
      *   (for example Civilization: Call to Power 2)
      * - some games do not explicitly poll for keyboard events
      *   (for example Morrowind in its key binding page)
+     *
+     * WinePS4 (v01.65): its driver has no events to fetch (the desktop gives input to wineserver itself), and this cost a
+     * game's main thread two requests to wineserver a frame. Mask 0, as PeekMessage leaves the queue: none. Still called: it
+     * shows what the program drew (one that waits for a key with GetDeviceState alone) and takes the cursor's messages.
      */
-    MsgWaitForMultipleObjectsEx(0, NULL, 0, QS_ALLINPUT, 0);
+    MsgWaitForMultipleObjectsEx(0, NULL, 0, dinput_polls() ? QS_ALLINPUT : 0, 0);
 }
 
 BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, void *reserved )

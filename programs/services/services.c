@@ -1040,6 +1040,15 @@ found:
             RtlInitUnicodeString( &value, val );
             RtlSetEnvironmentVariable( (WCHAR **)&environment, &name, &value );
         }
+        /* WinePS4 (v01.65): a switch for the drivers, whose environment is the registry's */
+        if (GetEnvironmentVariableW( L"WINEPS4_KEVENT_POOL", val, ARRAY_SIZE(val) ) - 1 < ARRAY_SIZE(val) - 1)
+        {
+            UNICODE_STRING name = RTL_CONSTANT_STRING(L"WINEPS4_KEVENT_POOL");
+            UNICODE_STRING value;
+
+            RtlInitUnicodeString( &value, val );
+            RtlSetEnvironmentVariable( (WCHAR **)&environment, &name, &value );
+        }
         CloseHandle(token);
     }
 

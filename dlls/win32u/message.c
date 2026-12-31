@@ -3328,7 +3328,11 @@ static DWORD wait_message( DWORD count, const HANDLE *handles, DWORD timeout, DW
     process_driver_events( QS_ALLINPUT, wake_mask, changed_mask );
     if (!(changed_mask & QS_SMRESULT) && (event = get_user_thread_info()->idle_event)) NtSetEvent( event, NULL );
 
-    do ret = NtWaitForMultipleObjects( count, handles, type, !!(flags & MWMO_ALERTABLE), abs );
+    /* WinePS4 (v01.65): no handle, no mask and no time (dinput's check_dinput_events): the driver's events were looked at
+     * above, and there is nothing to wait for. A cursor message behind another thread's input keeps the queue signaled,
+     * and with no mask the loop below would turn until that thread took its own. */
+    if (count == 1 && !timeout && !wake_mask && !changed_mask && !(flags & MWMO_ALERTABLE)) ret = WAIT_TIMEOUT;
+    else do ret = NtWaitForMultipleObjects( count, handles, type, !!(flags & MWMO_ALERTABLE), abs );
     while (ret == count - 1 && !process_driver_events( QS_ALLINPUT, wake_mask, changed_mask ));
 
     if (HIWORD(ret)) /* is it an error code? */
@@ -3455,6 +3459,17 @@ BOOL WINAPI NtUserWaitMessage(void)
     return NtUserMsgWaitForMultipleObjectsEx( 0, NULL, INFINITE, QS_ALLINPUT, 0 ) != WAIT_FAILED;
 }
 
+static BOOL peek_always_yields(void)
+{
+    static int always = -1;
+    if (always == -1)
+    {
+        const char *env = getenv( "WINEPS4_PEEK_YIELD" );
+        always = env && !strcmp( env, "1" );
+    }
+    return always;
+}
+
 /***********************************************************************
  *           NtUserPeekMessage  (win32u.@)
  */
@@ -3472,10 +3487,19 @@ BOOL WINAPI NtUserPeekMessage( MSG *msg_out, HWND hwnd, UINT first, UINT last, U
         if (!ret)
         {
             struct thunk_lock_params params = {.dispatch.callback = thunk_lock_callback};
+            struct user_thread_info *thread_info = get_user_thread_info();
+            const LONGLONG now = get_driver_check_time();
+            const BOOL spins = now - thread_info->last_empty_peek < 16;  /* (2 ms) */
             void *ret_ptr;
             ULONG ret_len;
 
             flush_window_surfaces( TRUE );
+
+            /* WinePS4 (v01.65): the core is given away only by a thread that does nothing but ask. A game asks once or twice
+             * a frame: its main thread stood behind every thread that was ready, for a turn each time.
+             * (WINEPS4_PEEK_YIELD=1: always, as Wine does) */
+            thread_info->last_empty_peek = now;
+            if (!spins && !thunk_lock_callback && !peek_always_yields()) return FALSE;
 
             if (!KeUserDispatchCallback( &params.dispatch, sizeof(params), &ret_ptr, &ret_len ) &&
                 ret_len == sizeof(params.locks))

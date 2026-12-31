@@ -962,8 +962,9 @@ static void set_env_var( WCHAR **env, SIZE_T *pos, SIZE_T *size,
 
 static void append_envW( WCHAR **env, SIZE_T *pos, SIZE_T *size, const char *name, const WCHAR *value )
 {
-    WCHAR nameW[32];
+    WCHAR nameW[128];  /* (WinePS4: 32; a game's settings may have longer names) */
 
+    if (strlen(name) >= ARRAY_SIZE(nameW)) return;
     ascii_to_unicode( nameW, name, strlen(name) + 1 );
     set_env_var( env, pos, size, nameW, wcslen(nameW), value );
 }
@@ -2042,6 +2043,17 @@ void init_startup_info(void)
     memcpy( env, (char *)info + info_size, env_size * sizeof(WCHAR) );
     env_pos = env_size - 1;
     add_dynamic_environment( &env, &env_pos, &env_size );
+#ifdef __PS4_WINE__
+    /* (v01.65) This program's own settings (WinePS4's port/ps4_main.c put them in the Unix environment only): a program that
+     * Steam or a launcher started has its parent's Windows environment, so its frame cap, Windows version, DXVK options,
+     * heap options and chosen DLLs were in wine.log and nowhere else. (WINEPS4_CHILD_ENV=0: as before) */
+    {
+        extern const char *const *ps4_program_env_names(void);
+        const char *const *names = ps4_program_env_names();
+
+        for (; *names; names++) append_envA( &env, &env_pos, &env_size, *names, getenv( *names ) );
+    }
+#endif
     is_prefix_bootstrap = !!find_env_var( env, env_pos, bootstrapW, ARRAY_SIZE(bootstrapW) );
     env[env_pos++] = 0;
 

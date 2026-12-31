@@ -215,19 +215,27 @@ static struct object *completion_get_sync( struct object *obj )
 static int completion_close_handle( struct object *obj, struct process *process, obj_handle_t handle )
 {
     struct completion *completion = (struct completion *)obj;
-    struct completion_wait *wait, *wait_next;
+    struct completion_wait *wait;
+    struct list *ptr;
 
     if (completion->obj.handle_count != 1) return 1;
 
-    LIST_FOR_EACH_ENTRY_SAFE( wait, wait_next, &completion->wait_queue, struct completion_wait, wait_queue_entry )
+    while ((ptr = list_head( &completion->wait_queue )))
     {
+        wait = LIST_ENTRY( ptr, struct completion_wait, wait_queue_entry );
         assert( wait->completion );
         wait->completion = NULL;
         list_remove( &wait->wait_queue_entry );
         if (!wait->msg)
         {
+            /* WinePS4 (v01.65): held, both: see add_completion */
+            struct thread *thread = (struct thread *)grab_object( wait->thread );
+
+            grab_object( &wait->obj );
             wake_up( &wait->obj, 0 );
-            cleanup_thread_completion( wait->thread );
+            cleanup_thread_completion( thread );
+            release_object( &wait->obj );
+            release_object( thread );
         }
     }
     signal_sync( completion->sync );
@@ -243,7 +251,11 @@ void cleanup_thread_completion( struct thread *thread )
         close_handle( thread->process, thread->completion_wait->handle );
         thread->completion_wait->handle = 0;
     }
-    if (thread->completion_wait->completion) list_remove( &thread->completion_wait->wait_queue_entry );
+    if (thread->completion_wait->completion)
+    {
+        list_remove( &thread->completion_wait->wait_queue_entry );
+        thread->completion_wait->completion = NULL;  /* (add_completion may hold it) */
+    }
     release_object( &thread->completion_wait->obj );
     thread->completion_wait = NULL;
 }
@@ -311,12 +323,27 @@ void add_completion( struct completion *completion, apc_param_t ckey, apc_param_
 
     list_add_tail( &completion->queue, &msg->queue_entry );
     completion->depth++;
+
+    /* WinePS4 (v01.65): a waiter whose process is gone already is killed by its own wake up (its pipe is closed), which
+     * freed its wait under this loop, and may close the port's last handle: wineserver ended with signal 11, and it is a
+     * thread of the desktop: the whole app closed. (Seen as a process of a job ended together with the one that waits
+     * on the job's port, as Chromium's do.) */
+    grab_object( completion );
+restart:
     LIST_FOR_EACH_ENTRY( wait, &completion->wait_queue, struct completion_wait, wait_queue_entry )
     {
+        int gone;
+
+        grab_object( &wait->obj );
         wake_up( &wait->obj, 1 );
-        if (list_empty( &completion->queue )) return;
+        gone = !wait->completion;
+        release_object( &wait->obj );
+        if (list_empty( &completion->queue )) goto done;
+        if (gone) goto restart;
     }
     if (!list_empty( &completion->queue )) signal_sync( completion->sync );
+done:
+    release_object( completion );
 }
 
 /* create a completion */

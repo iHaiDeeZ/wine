@@ -2309,7 +2309,44 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
         if (start > address_space_start || end < host_addr_space_limit || top_down)
         {
             if (!(ptr = map_free_area( start, end, host_size, top_down, unix_prot, align_mask )))
+            {
+#ifdef __PS4_WINE__
+                /* (v01.65) a 32-bit program out of addresses, with memory still free: until now it left no line, and its
+                 * crash afterwards looked like any other */
+                static unsigned int told;
+                static size_t smallest = ~(size_t)0;
+                /* (a program that looks for its largest block at the start uses the first ones up: later, the smaller) */
+                if ((ULONG_PTR)end <= 0x100000000ull && (told < 8 || host_size <= smallest / 2))
+                {
+                    struct file_view *view;
+                    char *last = start;
+                    size_t largest = 0, total = 0;
+
+                    told++;
+                    smallest = min( smallest, host_size );
+                    WINE_RB_FOR_EACH_ENTRY( view, &views_tree, struct file_view, entry )
+                    {
+                        char *base = view->base;
+                        if (base >= (char *)end) break;
+                        if (base > last)
+                        {
+                            total += base - last;
+                            largest = max( largest, (size_t)(base - last) );
+                        }
+                        if (base + view->size > last) last = base + view->size;
+                    }
+                    if (last < (char *)end)
+                    {
+                        total += (char *)end - last;
+                        largest = max( largest, (size_t)((char *)end - last) );
+                    }
+                    ERR( "no room for %u KiB below 4 GiB: %u MiB of addresses free, the largest range %u MiB "
+                         "(WinePS4's own image at 0x60000000 not taken off)\n",
+                         (UINT)(host_size >> 10), (UINT)(total >> 20), (UINT)(largest >> 20) );
+                }
+#endif
                 return STATUS_NO_MEMORY;
+            }
             TRACE( "got mem with map_free_area %p-%p\n", ptr, (char *)ptr + size );
             goto done;
         }
@@ -3974,6 +4011,18 @@ void virtual_init(void)
     size = 2 * view_block_size + (1U << (32 - page_shift));
 #endif
     view_block_start = alloc_virtual_heap( size );
+#ifdef __PS4_WINE__
+    if (view_block_start == MAP_FAILED)  /* (v01.65: signal 11 at 0xfffff until now, #29) */
+    {
+        extern void ps4_process_exit_now( int status ) __attribute__((noreturn));
+        extern unsigned long long ps4_vm_direct_total_free( void );
+        extern unsigned long long ps4_vm_direct_run( void );
+        dprintf( 2, "wineps4: process %d: no memory for Wine's tables (%zu KiB: %s; direct memory %llu MiB free, the largest "
+                 "piece %llu MiB): the program can't start\n", (int)getpid(), size >> 10, strerror( errno ),
+                 ps4_vm_direct_total_free() >> 20, ps4_vm_direct_run() >> 20 );
+        ps4_process_exit_now( STATUS_NO_MEMORY );
+    }
+#endif
     assert( view_block_start != MAP_FAILED );
     view_block_end = view_block_start + view_block_size / sizeof(*view_block_start);
     free_ranges = (void *)((char *)view_block_start + view_block_size);
