@@ -2638,6 +2638,21 @@ static NTSTATUS read_directory_data_stat( struct dir_data *data, const char *uni
 
 
 /***********************************************************************
+ *           is_deleted_entry
+ *
+ * A deleted file's record stays in its directory with inode 0 where it was the first of its 512 bytes (UFS: FreeBSD, the PS4).
+ * FreeBSD's readdir leaves these out, the one the PS4's toolchain has doesn't. (0 alone says little: some file systems have
+ * no inode numbers.)
+ */
+static BOOL is_deleted_entry( int root_fd, const char *unix_name, const struct dirent *de )
+{
+    struct stat st;
+
+    return !de->d_ino && fstatat( root_fd, unix_name, &st, AT_SYMLINK_NOFOLLOW ) == -1 && errno == ENOENT;
+}
+
+
+/***********************************************************************
  *           read_directory_readdir
  *
  * Read a directory using the POSIX readdir interface; helper for NtQueryDirectoryFile.
@@ -2646,6 +2661,7 @@ static NTSTATUS read_directory_data_readdir( struct dir_data *data, const UNICOD
 {
     struct dirent *de;
     NTSTATUS status = STATUS_NO_MEMORY;
+    BOOL has_inodes = FALSE;
     DIR *dir = opendir( "." );
 
     if (!dir) return STATUS_NO_SUCH_FILE;
@@ -2654,7 +2670,12 @@ static NTSTATUS read_directory_data_readdir( struct dir_data *data, const UNICOD
     if (!append_entry( data, "..", NULL, mask )) goto done;
     while ((de = readdir( dir )))
     {
-        if (!strcmp( de->d_name, "." ) || !strcmp( de->d_name, ".." )) continue;
+        if (!strcmp( de->d_name, "." ) || !strcmp( de->d_name, ".." ))
+        {
+            if (de->d_ino) has_inodes = TRUE;
+            continue;
+        }
+        if (has_inodes && is_deleted_entry( AT_FDCWD, de->d_name, de )) continue;
         if (!append_entry( data, de->d_name, NULL, mask )) goto done;
     }
     status = STATUS_SUCCESS;
@@ -2744,7 +2765,16 @@ static NTSTATUS init_cached_dir_data( struct dir_data **data_ret, int fd, const 
     i = 0;
     if (i < data->count && !strcmp( data->names[i].unix_name, "." )) i++;
     if (i < data->count && !strcmp( data->names[i].unix_name, ".." )) i++;
-    if (i < data->count) qsort( data->names + i, data->count - i, sizeof(*data->names), name_compare );
+    if (i < data->count)
+    {
+        unsigned int next;
+
+        qsort( data->names + i, data->count - i, sizeof(*data->names), name_compare );
+        /* a deleted file's record (is_deleted_entry) and the one of the new file with its name: once */
+        for (next = i + 1; next < data->count; next++)
+            if (strcmp( data->names[next].unix_name, data->names[i].unix_name )) data->names[++i] = data->names[next];
+        data->count = i + 1;
+    }
 
     if (data->count)
     {
@@ -3048,6 +3078,7 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
         if (ret == length && !wcsnicmp( buffer, name, ret ))
         {
             strcpy( unix_name + pos, de->d_name );
+            if (is_deleted_entry( root_fd, unix_name, de )) continue;
             closedir( dir );
             return STATUS_SUCCESS;
         }
@@ -3061,6 +3092,7 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
             if (ret == length && !wcsnicmp( short_nameW, name, length ))
             {
                 strcpy( unix_name + pos, de->d_name );
+                if (is_deleted_entry( root_fd, unix_name, de )) continue;
                 closedir( dir );
                 return STATUS_SUCCESS;
             }

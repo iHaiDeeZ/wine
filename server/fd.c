@@ -2759,7 +2759,24 @@ void default_fd_reselect_async( struct fd *fd, struct async_queue *queue )
     }
 }
 
-static int is_dir_empty( int fd )
+/* A deleted file's record stays in its folder with inode 0 where it was the first of its 512 bytes (UFS: FreeBSD, the PS4).
+ * FreeBSD's readdir leaves these out, the one the PS4's toolchain has doesn't. (0 alone says little: some file systems have
+ * no inode numbers.) */
+static int is_deleted_entry( const char *dir_name, const struct dirent *de )
+{
+    struct stat st;
+    char *name;
+    int ret;
+
+    if (de->d_ino || !dir_name) return 0;
+    if (!(name = malloc( strlen( dir_name ) + strlen( de->d_name ) + 2 ))) return 0;
+    sprintf( name, "%s/%s", dir_name, de->d_name );
+    ret = lstat( name, &st ) == -1 && errno == ENOENT;
+    free( name );
+    return ret;
+}
+
+static int is_dir_empty( int fd, const char *dir_name )
 {
     DIR *dir;
     int empty;
@@ -2779,6 +2796,7 @@ static int is_dir_empty( int fd )
     while (empty && (de = readdir( dir )))
     {
         if (!strcmp( de->d_name, "." ) || !strcmp( de->d_name, ".." )) continue;
+        if (is_deleted_entry( dir_name, de )) continue;
         empty = 0;
     }
     closedir( dir );
@@ -2909,7 +2927,7 @@ static void set_reparse_point( struct fd *fd, struct async *async )
         return;
     }
 
-    if (S_ISDIR(st.st_mode) && !is_dir_empty( fd->unix_fd ))
+    if (S_ISDIR(st.st_mode) && !is_dir_empty( fd->unix_fd, fd->unix_name ))
     {
         set_error( STATUS_DIRECTORY_NOT_EMPTY );
         return;
@@ -3240,7 +3258,7 @@ static void set_fd_disposition( struct fd *fd, unsigned int flags )
         }
         else if (S_ISDIR( st.st_mode ))  /* can't remove non-empty directories */
         {
-            switch (is_dir_empty( fd->unix_fd ))
+            switch (is_dir_empty( fd->unix_fd, fd->unix_name ))
             {
             case -1:
                 file_set_error();
