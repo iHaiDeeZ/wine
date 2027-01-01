@@ -2768,7 +2768,9 @@ static int is_deleted_entry( const char *dir_name, const struct dirent *de )
     char *name;
     int ret;
 
-    if (de->d_ino || !dir_name) return 0;
+    if (de->d_ino) return 0;
+    if (!de->d_name[0]) return 1;  /* (an unused part of a folder that a file system check has mended) */
+    if (!dir_name) return 0;
     if (!(name = malloc( strlen( dir_name ) + strlen( de->d_name ) + 2 ))) return 0;
     sprintf( name, "%s/%s", dir_name, de->d_name );
     ret = lstat( name, &st ) == -1 && errno == ENOENT;

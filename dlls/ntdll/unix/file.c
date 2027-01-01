@@ -2648,7 +2648,9 @@ static BOOL is_deleted_entry( int root_fd, const char *unix_name, const struct d
 {
     struct stat st;
 
-    return !de->d_ino && fstatat( root_fd, unix_name, &st, AT_SYMLINK_NOFOLLOW ) == -1 && errno == ENOENT;
+    if (de->d_ino) return FALSE;
+    if (!de->d_name[0]) return TRUE;  /* (an unused part of a folder that a file system check has mended) */
+    return fstatat( root_fd, unix_name, &st, AT_SYMLINK_NOFOLLOW ) == -1 && errno == ENOENT;
 }
 
 
